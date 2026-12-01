@@ -1,5 +1,5 @@
 --[[
-  CORSA OVERTAKE  v1.3
+  CORSA OVERTAKE  v1.4
   Overtake scoring for AssettoServer traffic servers (CSP online script).
 
   Load it from the server's csp_extra_options.ini:
@@ -36,7 +36,12 @@ local CFG = {
   CHAT_ON_BANK_MIN   = 2000,  -- post banked runs at or above this to the chat (0 = off)
   SCORETRACKER       = false, -- true = also send runs to ScoreTrackerPlugin (server plugin)
   -- Raw GitHub link to corsa_wordmark.png (upload it next to this script). Empty = text logo.
-  LOGO_URL           = 'https://raw.githubusercontent.com/freered9855-sudo/corsa_overtake/refs/heads/main/corsa_wordmark.png',
+  LOGO_URL           = '',
+  -- SHOULDER RULE: needs the lane map (corsa_lanes.txt) on GitHub. Empty = shoulder rule off.
+  LANES_URL          = '',
+  SHOULDER_DIST      = 2.5,   -- metres from the nearest traffic lane centre that counts as shoulder
+  SHOULDER_TIME      = 3,     -- seconds allowed on the shoulder before the run resets
+  OFFROAD_DIST       = 7,     -- further than this from any lane (ramps, parking areas): rule ignored
 }
 
 ---------------------------------------------------------------------------
@@ -121,6 +126,7 @@ local stored = ac.storage {
   showHud = true,
   showBoard = true,
   allTimeBest = 0,
+  debugLanes = false,
 }
 
 ---------------------------------------------------------------------------
@@ -252,7 +258,12 @@ local function endRun(reason)
   local banked = reason == 'banked' or (reason == 'crash' and CFG.CRASH_BANKS_SCORE)
   run.active = false
 
-  if reason == 'crash' then
+  if reason == 'shoulder' then
+    crashFlash = 1
+    fx.shake = 0.6
+    if final > 0 then fx.stamp = { text = 'SHOULDER', color = C.orange, age = 0 } end
+    setStatus('SHOULDER  ·  RUN LOST (' .. fmt(final) .. ')', C.orange, 4)
+  elseif reason == 'crash' then
     crashFlash = 1
     fx.shake = 1
     if final > 0 then fx.stamp = { text = banked and 'CRASHED' or 'RUN LOST', color = C.red, age = 0 } end
@@ -290,7 +301,88 @@ local function endRun(reason)
   sendScore(true)
 end
 
+---------------------------------------------------------------------------
+-- LANE MAP (shoulder rule): traffic lane centre lines, downloaded once
+---------------------------------------------------------------------------
+local lanes = { state = 'off', segs = 0 }    -- state: off / loading / ready / failed
+local segAx, segAy, segAz, segBx, segBy, segBz = {}, {}, {}, {}, {}, {}
+local grid = {}
+local CELL = 25
+local shoulder = { on = false, timer = 0, dist = -1, warnT = 0 }
+
+local function cellKey(cx, cz) return cx * 100003 + cz end
+
+local function parseLanes(body)
+  local n = 0
+  for line in body:gmatch('[^\n]+') do
+    if line:sub(1, 3) ~= 'CL1' then
+      local px, py, pz
+      for a, b, c in line:gmatch('(-?%d+),(-?%d+),(-?%d+)') do
+        a, b, c = tonumber(a), tonumber(b), tonumber(c)
+        if px == nil then
+          px, py, pz = a / 10, b / 10, c / 10
+        else
+          local qx, qy, qz = px + a / 10, py + b / 10, pz + c / 10
+          n = n + 1
+          segAx[n], segAy[n], segAz[n], segBx[n], segBy[n], segBz[n] = px, py, pz, qx, qy, qz
+          local m = CFG.OFFROAD_DIST + 1
+          local cx1, cx2 = math.floor((math.min(px, qx) - m) / CELL), math.floor((math.max(px, qx) + m) / CELL)
+          local cz1, cz2 = math.floor((math.min(pz, qz) - m) / CELL), math.floor((math.max(pz, qz) + m) / CELL)
+          for cx = cx1, cx2 do
+            for cz = cz1, cz2 do
+              local k = cellKey(cx, cz)
+              local t = grid[k]
+              if not t then t = {}; grid[k] = t end
+              t[#t + 1] = n
+            end
+          end
+          px, py, pz = qx, qy, qz
+        end
+      end
+    end
+  end
+  return n
+end
+
+if CFG.LANES_URL ~= '' then
+  lanes.state = 'loading'
+  web.get(CFG.LANES_URL, function(err, response)
+    if err or not response or not response.body or response.body:sub(1, 3) ~= 'CL1' then
+      lanes.state = 'failed'
+      return
+    end
+    local ok, n = pcall(parseLanes, response.body)
+    if ok and n > 0 then lanes.state, lanes.segs = 'ready', n else lanes.state = 'failed' end
+  end)
+end
+
+-- sideways distance (metres) from a position to the nearest lane centre line at the same height
+local function laneDistance(pos)
+  local t = grid[cellKey(math.floor(pos.x / CELL), math.floor(pos.z / CELL))]
+  if not t then return nil end
+  local best = nil
+  for i = 1, #t do
+    local k = t[i]
+    local ax, az, bx, bz = segAx[k], segAz[k], segBx[k], segBz[k]
+    local dx, dz = bx - ax, bz - az
+    local L = dx * dx + dz * dz
+    local u = L > 0 and clamp(((pos.x - ax) * dx + (pos.z - az) * dz) / L, 0, 1) or 0
+    local cy = segAy[k] + (segBy[k] - segAy[k]) * u
+    if math.abs(pos.y - cy) < 4 then
+      local ex, ez = ax + dx * u - pos.x, az + dz * u - pos.z
+      local d = math.sqrt(ex * ex + ez * ez)
+      if not best or d < best then best = d end
+    end
+  end
+  return best
+end
+
 local function registerPass(kind, lat, speed, side)
+  if shoulder.on then
+    if shoulder.warnT <= 0 then addPopup(0, 'SHOULDER · NO POINTS', C.orange, false) end
+    shoulder.warnT = 1                         -- passes from the shoulder never score
+    return
+  end
   local speedMult = 1 + clamp((speed - CFG.MIN_SPEED) / 120, 0, 1.5)
   local closeMult, comboAdd, label, color = 1, 1, 'OVERTAKE', C.white
   local far = false
@@ -376,6 +468,31 @@ function script.update(dt)
     endRun('crash')
     crashCooldown = 2
   end
+
+  -- shoulder rule
+  if lanes.state == 'ready' then
+    local d = laneDistance(player.position)
+    shoulder.dist = d or -1
+    local wasOn = shoulder.on
+    if d == nil or d > CFG.OFFROAD_DIST then
+      shoulder.on = false                       -- ramps, parking areas, off the network
+    elseif wasOn then
+      shoulder.on = d > CFG.SHOULDER_DIST - 0.3 -- small margin so it doesn't flicker
+    else
+      shoulder.on = d > CFG.SHOULDER_DIST
+    end
+    if shoulder.on and run.active and speed > 20 then
+      shoulder.timer = shoulder.timer + dt
+      if shoulder.timer >= CFG.SHOULDER_TIME then
+        endRun('shoulder')
+        shoulder.timer = 0
+        crashCooldown = 2
+      end
+    else
+      shoulder.timer = math.max(0, shoulder.timer - dt * 2)
+    end
+  end
+  shoulder.warnT = math.max(0, shoulder.warnT - dt)
 
   -- combo timer
   if run.active then
@@ -586,6 +703,20 @@ local function drawScorePanel(S, dt, screen)
   rect(x, y, x + 5 * S, y + h - 10 * S, C.yellow)
   dragHint('score', x, y, w, h, S)
 
+  -- shoulder warning: pulsing orange frame around the panel
+  if run.active and shoulder.on then
+    local pa = 0.55 + 0.45 * math.sin(clock * 12)
+    local bc, t = withA(C.orange, pa), 3 * S
+    rect(x - t, y - t, x + w + t, y, bc)
+    rect(x - t, y + h, x + w + t, y + h + t, bc)
+    rect(x - t, y, x, y + h, bc)
+    rect(x + w, y, x + w + t, y + h, bc)
+  end
+  if stored.debugLanes then
+    local dl = lanes.state ~= 'ready' and ('LANE MAP ' .. string.upper(lanes.state)) or (shoulder.dist >= 0 and string.format('LANE %.1f m', shoulder.dist) or 'LANE --')
+    text(dl, 12 * S, x + 12 * S, y + h + 6 * S, shoulder.on and C.orange or C.grey, fontBold)
+  end
+
   -----------------------------------------------------------------------
   -- SPEEDOMETER: outer ticks = speed, inner arc = combo timer, centre = combo
   local gx, gy, R = x + 84 * S, y + 86 * S, 64 * S
@@ -686,7 +817,10 @@ local function drawScorePanel(S, dt, screen)
   -- thin divider + status line
   rect(x0, y + 118 * S, right, y + 119 * S, A(C.dark))
   local line, lc = '', C.grey
-  if run.active and run.slowTimer > 0 then
+  if run.active and shoulder.on then
+    line = string.format('ON THE SHOULDER  ·  NO POINTS  ·  RESET IN %.1fs', math.max(0, CFG.SHOULDER_TIME - shoulder.timer))
+    lc = (math.floor(clock * 6) % 2 == 0) and C.orange or C.red
+  elseif run.active and run.slowTimer > 0 then
     line = string.format('BELOW %d KM/H  ·  BANKING IN %.1fs', CFG.MIN_SPEED, math.max(0, CFG.BANK_DELAY - run.slowTimer))
     lc = C.orange
   elseif status.t > 0 then
@@ -755,7 +889,7 @@ local function drawScorePanel(S, dt, screen)
     local slide = (1 - easeOut(p.age * 5)) * 40 * S
     local py = y + 6 * S + (i - 1) * 34 * S
     local size = (p.big and 26 or 21) * S
-    local ptsStr = '+' .. fmt(p.points)
+    local ptsStr = p.points == 0 and '0' or ('+' .. fmt(p.points))
     if p.label == 'NEW PERSONAL BEST' or p.label == 'SESSION BEST' then ptsStr = fmt(p.points) end
     para(popX + slide, py + 3 * S, popX + slide + 5 * S, py + size + 1 * S, 4 * S, withA(p.color, a))
     text(ptsStr, size, popX + slide + 14 * S, py, withA(p.color, a), fontBlack)
@@ -927,6 +1061,9 @@ ui.registerOnlineExtra(ui.Icons.CarFront, 'Corsa Overtake settings', nil, functi
   end
   if ui.button('Reset personal best') then stored.allTimeBest = 0 end
   ui.text('Tip: drag either panel with the mouse to move it.')
+  local lm = lanes.state == 'ready' and ('loaded (' .. lanes.segs .. ' segments)') or lanes.state
+  ui.text('Shoulder rule lane map: ' .. lm)
+  if ui.checkbox('Show lane distance (for tuning)', stored.debugLanes) then stored.debugLanes = not stored.debugLanes end
 end)
 
 sendScore(true)
