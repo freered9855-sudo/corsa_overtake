@@ -36,9 +36,9 @@ local CFG = {
   CHAT_ON_BANK_MIN   = 2000,  -- post banked runs at or above this to the chat (0 = off)
   SCORETRACKER       = false, -- true = also send runs to ScoreTrackerPlugin (server plugin)
   -- Raw GitHub link to corsa_wordmark.png (upload it next to this script). Empty = text logo.
-  LOGO_URL           = '',
+  LOGO_URL           = 'https://raw.githubusercontent.com/freered9855-sudo/corsa_overtake/refs/heads/main/corsa_wordmark.png',
   -- SHOULDER RULE: needs the lane map (corsa_lanes.txt) on GitHub. Empty = shoulder rule off.
-  LANES_URL          = '',
+  LANES_URL          = 'https://raw.githubusercontent.com/freered9855-sudo/corsa_overtake/refs/heads/main/corsa_lanes.txt',
   SHOULDER_DIST      = 2.5,   -- metres from the nearest traffic lane centre that counts as shoulder
   SHOULDER_TIME      = 3,     -- seconds allowed on the shoulder before the run resets
   OFFROAD_DIST       = 7,     -- further than this from any lane (ramps, parking areas): rule ignored
