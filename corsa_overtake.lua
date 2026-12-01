@@ -1,5 +1,5 @@
 --[[
-  CORSA OVERTAKE  v1.1
+  CORSA OVERTAKE  v1.2
   Overtake scoring for AssettoServer traffic servers (CSP online script).
 
   Load it from the server's csp_extra_options.ini:
@@ -35,6 +35,8 @@ local CFG = {
   MILESTONES         = { 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000 },
   CHAT_ON_BANK_MIN   = 2000,  -- post banked runs at or above this to the chat (0 = off)
   SCORETRACKER       = false, -- true = also send runs to ScoreTrackerPlugin (server plugin)
+  -- Raw GitHub link to corsa_wordmark.png (upload it next to this script). Empty = text logo.
+  LOGO_URL           = '',
 }
 
 ---------------------------------------------------------------------------
@@ -149,6 +151,17 @@ local milestone = nil                                    -- big centre banner
 local scorePulse = 0
 local comboPulse = 0
 local crashFlash = 0
+-- animation state (all driven from drawUI)
+local fx = {
+  intro = 99,        -- seconds since the run started (panel wipe + ring draw-on)
+  shake = 0,         -- crash shake 0..1
+  stamp = nil,       -- { text, color, age } big slanted stamp over the panel
+  streaks = {},      -- light streaks across the panel on near misses
+  echoes = {},       -- ring echoes when the combo reaches a new tier
+  pbPulse = 0,
+  lap = 0,           -- idle lapping dot position on the ring (0..1)
+}
+local COMBO_TIERS = { 5, 10, 20, 30, 50, 75, 100 }
 
 local function setStatus(text, color, seconds)
   status.text, status.color, status.t = text, color or C.grey, seconds or 3
@@ -229,6 +242,7 @@ local function startRun()
   run.milestoneIndex = 1
   run.peakCombo = 1
   displayScore = 0
+  fx.intro = 0
   setStatus('RUN STARTED', C.yellow, 2)
 end
 
@@ -240,6 +254,8 @@ local function endRun(reason)
 
   if reason == 'crash' then
     crashFlash = 1
+    fx.shake = 1
+    if final > 0 then fx.stamp = { text = banked and 'CRASHED' or 'RUN LOST', color = C.red, age = 0 } end
     if banked then
       setStatus('CRASHED  ·  BANKED ' .. fmt(final), C.red, 4)
     else
@@ -247,6 +263,7 @@ local function endRun(reason)
     end
   else
     setStatus('RUN BANKED  ·  ' .. fmt(final), C.green, 4)
+    if final > 0 then fx.stamp = { text = 'BANKED', color = C.yellow, age = 0 } end
   end
 
   if banked and final > 0 then
@@ -254,6 +271,7 @@ local function endRun(reason)
     if newSession then sessionBest = final end
     if final > (tonumber(stored.allTimeBest) or 0) then
       stored.allTimeBest = final
+      fx.pbPulse = 1
       addPopup(final, 'NEW PERSONAL BEST', C.yellow, true)
       burst(70, C.yellow)
     elseif newSession then
@@ -298,7 +316,14 @@ local function registerPass(kind, lat, speed, side)
 
   local pts = math.ceil(CFG.BASE_POINTS * speedMult * closeMult * run.combo)
   run.score = run.score + pts
+  local oldCombo = run.combo
   run.combo = run.combo + comboAdd
+  for _, t in ipairs(COMBO_TIERS) do
+    if oldCombo < t and run.combo >= t then table.insert(fx.echoes, { age = 0, tier = t }) end
+  end
+  if closeMult >= 3 or label == 'LANE SPLIT' then
+    for k = 1, 3 do table.insert(fx.streaks, { age = -k * 0.04, y = math.random(), len = 0.35 + math.random() * 0.3 }) end
+  end
   run.peakCombo = math.max(run.peakCombo, run.combo)
   run.passes = run.passes + 1
   if not far then
@@ -420,7 +445,12 @@ end
 -- DRAWING
 ---------------------------------------------------------------------------
 local fontBold = ui.DWriteFont('Bahnschrift'):weight(ui.DWriteFont.Weight.Bold)
+local fontBlack = ui.DWriteFont('Bahnschrift'):weight(ui.DWriteFont.Weight.Black):style(ui.DWriteFont.Style.Italic)
 local fontReg = ui.DWriteFont('Bahnschrift')
+local LOGO_ASPECT = 3.875   -- corsa_wordmark.png is 651 x 168
+
+local IA = 1                -- content alpha of the panel being drawn (intro fade)
+local function A(c, a) return withA(c, (a or 1) * IA) end
 
 local function text(str, size, x, y, color, font)
   ui.pushDWriteFont(font or fontBold)
@@ -435,7 +465,87 @@ local function textW(str, size, font)
 end
 local function rect(x1, y1, x2, y2, color, r) ui.drawRectFilled(vec2(x1, y1), vec2(x2, y2), color, r or 0) end
 
--- drag & drop state
+-- slanted box: top edge shifted right by `skew` (racing-style parallelogram)
+local function para(x1, y1, x2, y2, skew, color)
+  ui.pathLineTo(vec2(x1 + skew, y1))
+  ui.pathLineTo(vec2(x2 + skew, y1))
+  ui.pathLineTo(vec2(x2, y2))
+  ui.pathLineTo(vec2(x1, y2))
+  ui.pathFillConvex(color)
+end
+
+local function easeOut(t) t = sat(t); return 1 - (1 - t) ^ 3 end
+local function easeInOut(t) t = sat(t); return t < 0.5 and 4 * t ^ 3 or 1 - (-2 * t + 2) ^ 3 / 2 end
+
+-- logo: the CORSA wordmark image if a link is set, otherwise drawn as text
+local function drawLogo(x, y, h, alpha)
+  if CFG.LOGO_URL ~= '' then
+    ui.drawImage(CFG.LOGO_URL, vec2(x, y), vec2(x + h * LOGO_ASPECT, y + h), rgbm(1, 1, 1, alpha))
+    return h * LOGO_ASPECT
+  end
+  text('CORSA', h * 0.9, x, y - h * 0.05, withA(C.yellow, alpha), fontBlack)
+  return textW('CORSA', h * 0.9, fontBlack)
+end
+
+---------------------------------------------------------------------------
+-- The Nordschleife emblem from the Corsa logo, as a path we can animate
+---------------------------------------------------------------------------
+local RING_PTS = {0.095,0.219,0.115,0.204,0.139,0.180,0.161,0.155,0.174,0.128,0.169,0.100,0.171,0.073,0.191,0.050,0.218,0.044,0.246,0.054,0.278,0.056,0.307,0.046,0.332,0.028,0.362,0.017,0.391,0.004,0.417,0.000,0.429,0.020,0.430,0.051,0.442,0.078,0.468,0.096,0.498,0.106,0.529,0.115,0.557,0.130,0.584,0.148,0.613,0.160,0.643,0.156,0.671,0.142,0.699,0.141,0.714,0.161,0.709,0.189,0.715,0.214,0.739,0.231,0.758,0.252,0.753,0.277,0.739,0.303,0.727,0.333,0.708,0.359,0.685,0.382,0.658,0.401,0.628,0.411,0.605,0.426,0.610,0.450,0.625,0.475,0.619,0.501,0.596,0.521,0.570,0.540,0.544,0.560,0.517,0.579,0.490,0.596,0.462,0.611,0.433,0.625,0.405,0.640,0.377,0.656,0.350,0.675,0.325,0.698,0.301,0.721,0.276,0.744,0.251,0.769,0.227,0.793,0.202,0.817,0.177,0.839,0.152,0.861,0.126,0.880,0.101,0.884,0.080,0.881,0.065,0.901,0.051,0.930,0.048,0.959,0.048,0.984,0.027,1.000,0.003,0.996,0.000,0.970,0.012,0.941,0.025,0.912,0.029,0.883,0.026,0.854,0.041,0.828,0.065,0.805,0.094,0.792,0.126,0.789,0.157,0.782,0.185,0.769,0.202,0.752,0.188,0.738,0.159,0.736,0.129,0.729,0.101,0.715,0.077,0.694,0.053,0.672,0.033,0.649,0.027,0.608,0.030,0.543,0.036,0.478,0.046,0.413,0.059,0.348,0.075,0.284,0.095,0.219}
+local RING_ASPECT = 0.758
+local RING_DOT = { 0.083, 0.860 }
+local RING, RING_LEN = {}, {}
+do
+  local total = 0
+  for i = 1, #RING_PTS, 2 do
+    local p = { RING_PTS[i], RING_PTS[i + 1] }
+    if #RING > 0 then
+      local q = RING[#RING]
+      total = total + math.sqrt((p[1] - q[1]) ^ 2 + (p[2] - q[2]) ^ 2)
+    end
+    RING[#RING + 1] = p
+    RING_LEN[#RING_LEN + 1] = total
+  end
+  for i = 1, #RING_LEN do RING_LEN[i] = RING_LEN[i] / total end
+end
+
+local function ringAt(f)
+  f = f % 1
+  for i = 2, #RING do
+    if RING_LEN[i] >= f then
+      local a, b = RING[i - 1], RING[i]
+      local t = (f - RING_LEN[i - 1]) / math.max(1e-6, RING_LEN[i] - RING_LEN[i - 1])
+      return a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t
+    end
+  end
+  return RING[#RING][1], RING[#RING][2]
+end
+
+-- draw the part of the ring between fractions f0..f1 (0..1), optionally scaled about its centre
+local function drawRing(ox, oy, h, f0, f1, color, thick, scale)
+  scale = scale or 1
+  local cx, cy = ox + h * RING_ASPECT / 2, oy + h / 2
+  local function P(px, py) return vec2(cx + (ox + px * h - cx) * scale, cy + (oy + py * h - cy) * scale) end
+  if f1 - f0 <= 0.001 then return end
+  local x, y = ringAt(f0)
+  ui.pathLineTo(P(x, y))
+  for i = 1, #RING do
+    if RING_LEN[i] > f0 and RING_LEN[i] < f1 then ui.pathLineTo(P(RING[i][1], RING[i][2])) end
+  end
+  x, y = ringAt(math.min(f1, 0.99999))
+  ui.pathLineTo(P(x, y))
+  ui.pathStroke(color, false, thick)
+end
+
+local function ringHead(ox, oy, h, f, color, S)
+  local x, y = ringAt(f)
+  local p = vec2(ox + x * h, oy + y * h)
+  ui.drawCircleFilled(p, 9 * S, withA(color, 0.22 * IA))
+  ui.drawCircleFilled(p, 4.2 * S, A(color))
+end
+
+---------------------------------------------------------------------------
+-- drag & drop
+---------------------------------------------------------------------------
 local drag = { panel = nil, ox = 0, oy = 0, wasDown = false }
 local panelRects = {}
 local hoverT = { score = 0, board = 0 }
@@ -467,13 +577,30 @@ end
 local function dragHint(name, x, y, w, h, S)
   local a = hoverT[name] or 0
   if a <= 0 then return end
-  ui.drawRect(vec2(x - 2, y - 2), vec2(x + w + 2, y + h + 2), withA(C.yellow, 0.7 * a), 8 * S)
+  ui.drawRect(vec2(x - 2, y - 2), vec2(x + w + 2, y + h + 2), withA(C.yellow, 0.7 * a), 6 * S)
   local hint = drag.panel == name and 'MOVING' or 'DRAG TO MOVE'
   text(hint, 13 * S, x + 2, y - 19 * S, withA(C.yellow, a), fontReg)
 end
 
+-- moving checkered strip (the flag pattern from the Corsa menus)
+local checkerOffset = 0
+local function checker(x1, y1, x2, cell, rows, alpha)
+  local off = checkerOffset % (cell * 2)
+  for r = 0, rows - 1 do
+    local cx = x1 - off + (r % 2) * cell
+    while cx < x2 do
+      local a1, a2 = math.max(cx, x1), math.min(cx + cell, x2)
+      if a2 > a1 then rect(a1, y1 + r * cell, a2, y1 + (r + 1) * cell, withA(C.white, 0.85 * alpha)) end
+      cx = cx + cell * 2
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- SCORE PANEL
+---------------------------------------------------------------------------
 local function drawScorePanel(S, dt, screen)
-  local w, h = 410 * S, 158 * S
+  local w, h = 450 * S, 176 * S
   local x = tonumber(stored.scoreX) or -1
   local y = tonumber(stored.scoreY) or -1
   if x < 0 then x = 40 * S end
@@ -481,58 +608,113 @@ local function drawScorePanel(S, dt, screen)
   x, y = clamp(x, 0, screen.x - w), clamp(y, 0, screen.y - h)
   panelRects.score = { x = x, y = y, w = w, h = h }
 
-  -- crash flash
-  if crashFlash > 0 then rect(x - 6 * S, y - 6 * S, x + w + 6 * S, y + h + 6 * S, withA(C.red, 0.45 * crashFlash), 14 * S) end
+  local player = ac.getCar(0)
+  local speed = player and player.speedKmh or 0
 
-  -- panel
-  rect(x, y, x + w, y + h, C.panel, 10 * S)
-  rect(x, y, x + 6 * S, y + h, C.yellow, 3 * S)
+  -- crash shake
+  fx.shake = math.max(0, fx.shake - dt * 1.8)
+  x = x + math.sin(clock * 72) * 10 * S * fx.shake ^ 2
+  fx.intro = fx.intro + dt
+  IA = fx.intro < 1 and sat((fx.intro - 0.1) / 0.3) or 1
+
+  -- red flash behind the panel on a crash
+  if crashFlash > 0 then rect(x - 6 * S, y - 6 * S, x + w + 6 * S, y + h + 6 * S, withA(C.red, 0.45 * crashFlash), 8 * S) end
+
+  -- panel body
+  rect(x, y, x + w, y + h, C.panel, 4 * S)
+  rect(x, y, x + 5 * S, y + h - 10 * S, C.yellow)
   dragHint('score', x, y, w, h, S)
 
-  local px = x + 22 * S
-  -- header
-  text('CORSA', 15 * S, px, y + 11 * S, C.yellow)
-  text('OVERTAKE', 15 * S, px + textW('CORSA ', 15 * S), y + 11 * S, C.white, fontReg)
-  local pb = 'PB ' .. fmt(tonumber(stored.allTimeBest) or 0)
-  text(pb, 15 * S, x + w - 16 * S - textW(pb, 15 * S), y + 11 * S, C.grey)
+  -----------------------------------------------------------------------
+  -- Nordschleife emblem = combo timer
+  local ringH = 118 * S
+  local rx, ry = x + 22 * S, y + 18 * S
+  drawRing(rx, ry, ringH, 0, 1, withA(C.yellow, 0.14), 2.2 * S)
+  local rdx, rdy = ringAt(0)
+  local cc = comboColor(run.combo)
+  if crashFlash > 0 then
+    drawRing(rx, ry, ringH, 0, 1, withA(C.red, crashFlash), 3.2 * S)
+  elseif run.active then
+    local drawOn = easeInOut(fx.intro / 0.8)
+    local f = drawOn < 1 and drawOn or sat(run.comboTimer / CFG.COMBO_TIME)
+    local rc = drawOn < 1 and C.yellow or cc
+    if f > 0.002 then
+      drawRing(rx, ry, ringH, 0, f, A(rc), 3.4 * S)
+      ringHead(rx, ry, ringH, f, rc, S)
+    end
+  else
+    -- idle: a dot laps the circuit, faster the faster you drive
+    fx.lap = (fx.lap + dt * (0.05 + speed / 2500)) % 1
+    local f0 = fx.lap - 0.07
+    if f0 >= 0 then drawRing(rx, ry, ringH, f0, fx.lap, withA(C.yellow, 0.8), 3 * S)
+    else
+      drawRing(rx, ry, ringH, 1 + f0, 1, withA(C.yellow, 0.8), 3 * S)
+      drawRing(rx, ry, ringH, 0, fx.lap, withA(C.yellow, 0.8), 3 * S)
+    end
+    local IAold = IA; IA = 1; ringHead(rx, ry, ringH, fx.lap, C.yellow, S); IA = IAold
+  end
+  -- start / finish dot
+  ui.drawCircleFilled(vec2(rx + RING_DOT[1] * ringH, ry + RING_DOT[2] * ringH), 3.2 * S, C.white)
+  -- echoes when the combo reaches a new tier
+  for i = #fx.echoes, 1, -1 do
+    local e = fx.echoes[i]
+    e.age = e.age + dt
+    if e.age > 0.7 then table.remove(fx.echoes, i)
+    else
+      local t = e.age / 0.7
+      drawRing(rx, ry, ringH, 0, 1, withA(comboColor(e.tier), 0.8 * (1 - t)), 2.4 * S * (1 - t) + 0.5, 1 + easeOut(t) * 0.55)
+    end
+  end
 
-  -- score (rolling + pulse)
+  -----------------------------------------------------------------------
+  local x0 = x + 128 * S
+  local right = x + w - 16 * S
+
+  -- header: logo · OVERTAKE · PB
+  local lw = drawLogo(x0, y + 14 * S, 20 * S, IA)
+  text('OVERTAKE', 13 * S, x0 + lw + 9 * S, y + 17 * S, A(C.grey), fontBold)
+  fx.pbPulse = math.max(0, fx.pbPulse - dt * 0.8)
+  local pb = 'PB ' .. fmt(tonumber(stored.allTimeBest) or 0)
+  local pbS = (14 + 4 * fx.pbPulse) * S
+  text(pb, pbS, right - textW(pb, pbS), y + 16 * S - 2 * fx.pbPulse * S, A(fx.pbPulse > 0 and C.yellow or C.grey))
+
+  -- score
   displayScore = approach(displayScore, run.score, 14, dt)
   if math.abs(displayScore - run.score) < 1 then displayScore = run.score end
   scorePulse = math.max(0, scorePulse - dt * 3)
-  local scoreSize = (46 + 8 * scorePulse) * S
+  local scoreSize = (50 + 8 * scorePulse) * S
   local scoreStr = fmt(displayScore)
-  text(scoreStr, scoreSize, px, y + 36 * S - 4 * scorePulse * S, run.active and C.white or C.grey)
-  text('PTS', 14 * S, px + textW(scoreStr, scoreSize) + 8 * S, y + 36 * S + scoreSize - 26 * S, C.grey, fontReg)
+  text(scoreStr, scoreSize, x0, y + 42 * S - 4 * scorePulse * S, A(run.active and C.white or C.grey), fontBlack)
+  text('PTS', 14 * S, x0 + textW(scoreStr, scoreSize, fontBlack) + 6 * S, y + 42 * S + scoreSize - 27 * S, A(C.grey), fontBold)
 
-  -- combo badge
+  -- combo badge (slanted)
   comboPulse = math.max(0, comboPulse - dt * 3)
-  local cc = comboColor(run.combo)
-  local comboStr = 'x' .. string.format('%.0f', math.floor(run.combo))
+  local bw, bh, sk = 98 * S, 52 * S, 12 * S
+  local bx, by = right - bw - sk, y + 44 * S
+  para(bx, by, bx + bw, by + bh, sk, A(C.panel2))
+  para(bx + sk * (1 - 4 * S / bh), by, bx + bw + sk * (1 - 4 * S / bh), by + 4 * S, sk * 4 * S / bh, A(cc))
+  local comboStr = 'x' .. string.format('%d', math.floor(run.combo))
   local cs = (34 + 10 * comboPulse) * S
-  local bw = 96 * S
-  local bx, by = x + w - bw - 16 * S, y + 36 * S
-  rect(bx, by, bx + bw, by + 56 * S, C.panel2, 8 * S)
-  rect(bx, by, bx + bw, by + 3 * S, cc, 2 * S)
-  local cw = textW(comboStr, cs)
-  text(comboStr, cs, bx + (bw - cw) / 2, by + (56 * S - cs) / 2 - 2 * S, cc)
-  -- combo timer bar
-  local tFrac = run.active and sat(run.comboTimer / CFG.COMBO_TIME) or 0
-  rect(bx, by + 60 * S, bx + bw, by + 64 * S, C.dark, 2 * S)
-  if tFrac > 0 then rect(bx, by + 60 * S, bx + bw * tFrac, by + 64 * S, cc, 2 * S) end
+  local cw = textW(comboStr, cs, fontBlack)
+  text(comboStr, cs, bx + sk / 2 + (bw - cw) / 2, by + (bh - cs * 1.2) / 2 + 2 * S, A(cc), fontBlack)
+  text('COMBO', 11 * S, bx + bw - textW('COMBO', 11 * S, fontReg), by + bh + 3 * S, A(C.grey), fontReg)
 
-  -- speed bar
-  local player = ac.getCar(0)
-  local speed = player and player.speedKmh or 0
-  local barX1, barX2, barY = px, x + w - 16 * S, y + 116 * S
-  local maxShown = 260
-  rect(barX1, barY, barX2, barY + 6 * S, C.dark, 3 * S)
-  local sFrac = sat(speed / maxShown)
+  -- speed: slanted segments like shift lights
+  local n, gap = 26, 3 * S
+  local sy, sh = y + 116 * S, 10 * S
+  local segW = (right - x0 - (n - 1) * gap) / n
+  local lit = math.floor(sat(speed / 260) * n + 0.5)
   local okSpeed = speed >= CFG.MIN_SPEED
-  rect(barX1, barY, barX1 + (barX2 - barX1) * sFrac, barY + 6 * S, okSpeed and C.yellow or C.red, 3 * S)
-  local mX = barX1 + (barX2 - barX1) * (CFG.MIN_SPEED / maxShown)
-  ui.drawLine(vec2(mX, barY - 3 * S), vec2(mX, barY + 9 * S), C.white, 2 * S)
-  text(string.format('%d', math.floor(speed)) .. ' KM/H', 14 * S, barX1, barY + 11 * S, okSpeed and C.white or C.red)
+  for i = 0, n - 1 do
+    local sx = x0 + i * (segW + gap)
+    local col = C.dark
+    if i < lit then col = okSpeed and (i >= n - 6 and C.white or C.yellow) or C.red end
+    para(sx, sy, sx + segW, sy + sh, 3 * S, A(col))
+  end
+  local mX = x0 + (right - x0) * (CFG.MIN_SPEED / 260)
+  ui.drawTriangleFilled(vec2(mX - 4 * S, sy + sh + 7 * S), vec2(mX + 4 * S, sy + sh + 7 * S), vec2(mX, sy + sh + 2 * S), A(C.white))
+  text(string.format('%d', math.floor(speed)), 16 * S, x0, sy + sh + 6 * S, A(okSpeed and C.white or C.red), fontBlack)
+  text('KM/H', 11 * S, x0 + textW(string.format('%d', math.floor(speed)), 16 * S, fontBlack) + 4 * S, sy + sh + 10 * S, A(C.grey), fontReg)
 
   -- status line
   local line, lc = '', C.grey
@@ -546,9 +728,56 @@ local function drawScorePanel(S, dt, screen)
   else
     line = 'SESSION BEST ' .. fmt(sessionBest) .. '  ·  PASSES ' .. run.passes
   end
-  local lw = textW(line, 13 * S, fontReg)
-  text(line, 13 * S, barX2 - lw, barY + 12 * S, lc, fontReg)
+  local lw2 = textW(line, 13 * S, fontReg)
+  text(line, 13 * S, right - lw2, sy + sh + 8 * S, A(lc), fontReg)
   status.t = math.max(0, status.t - dt)
+
+  -- checkered strip along the bottom, rolling with your speed
+  checkerOffset = checkerOffset + dt * speed / 3.6 * 3 * S
+  checker(x, y + h - 10 * S, x + w, 5 * S, 2, run.active and 1 or 0.55)
+
+  -- near-miss light streaks
+  ui.pushClipRect(vec2(x, y), vec2(x + w, y + h), true)
+  for i = #fx.streaks, 1, -1 do
+    local s = fx.streaks[i]
+    s.age = s.age + dt
+    local t = s.age / 0.35
+    if t > 1 then table.remove(fx.streaks, i)
+    elseif t > 0 then
+      local len = s.len * w * 0.6
+      local sx1 = x + (t * 1.6 - 0.3) * w
+      local sy1 = y + 10 * S + s.y * (h - 30 * S)
+      ui.drawLine(vec2(sx1, sy1), vec2(sx1 - len, sy1 + len * 0.1), withA(C.yellow, 0.75 * (1 - t)), 2.2 * S)
+    end
+  end
+  ui.popClipRect()
+
+  -- intro wipe: a yellow slash sweeps across as a run starts
+  if fx.intro < 0.5 then
+    local t = easeInOut(fx.intro / 0.5)
+    local wx = x - 40 * S + (w + 80 * S) * t
+    ui.pushClipRect(vec2(x, y), vec2(x + w, y + h), true)
+    para(wx, y, wx + 26 * S, y + h, 22 * S, withA(C.yellow, 0.95))
+    ui.popClipRect()
+  end
+
+  -- big stamp: RUN LOST / BANKED / CRASHED
+  if fx.stamp then
+    local st = fx.stamp
+    st.age = st.age + dt
+    if st.age > 1.6 then fx.stamp = nil
+    else
+      local a = sat(st.age / 0.06) * sat((1.6 - st.age) / 0.3)
+      local sc = 1.5 - 0.5 * easeOut(st.age / 0.18)
+      local ts = 34 * S
+      local tw = textW(st.text, ts, fontBlack)
+      local cx, cy = x + w / 2 + 40 * S, y + h / 2 - 8 * S
+      ui.beginScale()
+      para(cx - tw / 2 - 22 * S, cy - 26 * S, cx + tw / 2 + 18 * S, cy + 26 * S, 14 * S, withA(st.color, 0.95 * a))
+      text(st.text, ts, cx - tw / 2 + 2 * S, cy - ts * 0.62, withA(C.black, a), fontBlack)
+      ui.endScale(sc)
+    end
+  end
 
   -- popups (right of the panel)
   local popX = x + w + 14 * S
@@ -556,18 +785,19 @@ local function drawScorePanel(S, dt, screen)
   for i, p in ipairs(popups) do
     p.age = p.age + dt
     local a = sat(1 - (p.age - 2.2) / 0.6) * sat(p.age * 8)
-    local slide = (1 - sat(p.age * 6)) * 30 * S
+    local slide = (1 - easeOut(p.age * 5)) * 40 * S
     local py = y + 6 * S + (i - 1) * 34 * S
     local size = (p.big and 26 or 21) * S
     local ptsStr = '+' .. fmt(p.points)
     if p.label == 'NEW PERSONAL BEST' or p.label == 'SESSION BEST' then ptsStr = fmt(p.points) end
-    text(ptsStr, size, popX + slide, py, withA(p.color, a))
-    text(p.label, 14 * S, popX + slide + textW(ptsStr, size) + 8 * S, py + size - 17 * S, withA(C.white, a * 0.9))
+    para(popX + slide, py + 3 * S, popX + slide + 5 * S, py + size + 1 * S, 4 * S, withA(p.color, a))
+    text(ptsStr, size, popX + slide + 14 * S, py, withA(p.color, a), fontBlack)
+    text(p.label, 14 * S, popX + slide + 22 * S + textW(ptsStr, size, fontBlack), py + size - 17 * S, withA(C.white, a * 0.9))
   end
   for i = #popups, 1, -1 do if popups[i].age > 2.8 then table.remove(popups, i) end end
 
   -- particles (from the combo badge)
-  local ox, oy = bx + bw / 2, by + 28 * S
+  local ox, oy = bx + bw / 2, by + bh / 2
   for i = #particles, 1, -1 do
     local p = particles[i]
     p.life = p.life - dt
@@ -582,28 +812,60 @@ local function drawScorePanel(S, dt, screen)
   end
 
   crashFlash = math.max(0, crashFlash - dt * 1.5)
+  IA = 1
 end
 
+---------------------------------------------------------------------------
+-- MILESTONE BANNER (slides across the top of the screen)
+---------------------------------------------------------------------------
 local function drawMilestone(S, dt, screen)
   if not milestone then return end
   milestone.age = milestone.age + dt
   local t = milestone.age
-  if t > 2.2 then milestone = nil; return end
-  local a = sat(t * 6) * sat((2.2 - t) / 0.5)
-  local sc = 0.6 + 0.4 * easeOutBack(sat(t * 3))
-  local size = 64 * S * sc
-  local w1 = textW(milestone.text, size)
-  local cx, cy = screen.x / 2, screen.y * 0.22
-  text('MILESTONE', 16 * S, cx - textW('MILESTONE', 16 * S) / 2, cy - 22 * S, withA(C.yellow, a))
-  text(milestone.text, size, cx - w1 / 2, cy, withA(C.white, a))
+  if t > 2.1 then milestone = nil; return end
+  local inT, outT = easeOut(t / 0.32), easeInOut((t - 1.7) / 0.4)
+  local bw, bh, sk = 560 * S, 96 * S, 30 * S
+  local cx = screen.x / 2 + (1 - inT) * -(screen.x * 0.7) + outT * (screen.x * 0.7)
+  local cy = screen.y * 0.1
+  local x1, y1 = cx - bw / 2, cy - bh / 2
+
+  -- speed lines trailing the banner
+  for k = 0, 5 do
+    local ly = y1 + 10 * S + k * (bh - 20 * S) / 5
+    local ll = (80 + (k * 37) % 90) * S * (1 - outT)
+    ui.drawLine(vec2(x1 - 20 * S - ll, ly), vec2(x1 - 12 * S, ly), withA(C.yellow, 0.5 * inT), 2 * S)
+  end
+  para(x1, y1, x1 + bw, y1 + bh, sk, C.yellow)
+  -- checkered edge on the right, following the slant
+  local rows, cell = 6, bh / 6
+  for r = 0, rows - 1 do
+    for c = 0, 1 do
+      if (r + c) % 2 == 0 then
+        local qy1, qy2 = y1 + r * cell, y1 + (r + 1) * cell
+        local s1, s2 = sk * (1 - (qy1 - y1) / bh), sk * (1 - (qy2 - y1) / bh)
+        local qx = x1 + bw - (2 - c) * cell
+        ui.pathLineTo(vec2(qx + s1, qy1)); ui.pathLineTo(vec2(qx + cell + s1, qy1))
+        ui.pathLineTo(vec2(qx + cell + s2, qy2)); ui.pathLineTo(vec2(qx + s2, qy2))
+        ui.pathFillConvex(C.black)
+      end
+    end
+  end
+  text('MILESTONE', 15 * S, x1 + sk + 26 * S, y1 + 10 * S, C.black, fontBold)
+  local ns = 58 * S
+  text(milestone.text, ns, x1 + sk * 0.5 + 24 * S, y1 + 24 * S, C.black, fontBlack)
+  local nw = textW(milestone.text, ns, fontBlack)
+  text('PTS', 18 * S, x1 + sk * 0.5 + 34 * S + nw, y1 + 24 * S + ns - 28 * S, C.black, fontBold)
 end
 
-local function drawBoard(S, screen)
-  -- collect connected drivers
+---------------------------------------------------------------------------
+-- LEADERBOARD
+---------------------------------------------------------------------------
+local rowY = {}
+
+local function drawBoard(S, dt, screen)
   local rows = {}
   local sim = ac.getSim()
-  local me = { idx = 0, name = ac.getDriverName(0), best = sessionBest, current = run.active and math.floor(run.score) or 0, live = run.active, me = true }
-  table.insert(rows, me)
+  table.insert(rows, { idx = 0, name = ac.getDriverName(0), best = sessionBest, current = run.active and math.floor(run.score) or 0, live = run.active, me = true })
   for idx, e in pairs(board) do
     local car = idx < sim.carsCount and ac.getCar(idx) or nil
     if car and car.isConnected then
@@ -625,7 +887,7 @@ local function drawBoard(S, screen)
 
   local w = 340 * S
   local rowH = 28 * S
-  local h = 44 * S + rowH * (shown + (extraMe and 1 or 0)) + 8 * S
+  local h = 52 * S + rowH * (shown + (extraMe and 1 or 0)) + 14 * S
   local x = tonumber(stored.boardX) or -1
   local y = tonumber(stored.boardY) or -1
   if x < 0 then x = screen.x - w - 40 * S end
@@ -633,35 +895,44 @@ local function drawBoard(S, screen)
   x, y = clamp(x, 0, screen.x - w), clamp(y, 0, screen.y - h)
   panelRects.board = { x = x, y = y, w = w, h = h }
 
-  rect(x, y, x + w, y + h, C.panel, 10 * S)
-  rect(x, y, x + w, y + 3 * S, C.yellow, 2 * S)
+  rect(x, y, x + w, y + h, C.panel, 4 * S)
+  rect(x, y, x + w, y + 4 * S, C.yellow)
   dragHint('board', x, y, w, h, S)
-  text('LEADERBOARD', 15 * S, x + 14 * S, y + 12 * S, C.yellow)
+  -- header: mini emblem + title
+  local eh = 30 * S
+  drawRing(x + 14 * S, y + 12 * S, eh, 0, 1, C.yellow, 1.8 * S)
+  text('LEADERBOARD', 17 * S, x + 14 * S + eh * RING_ASPECT + 10 * S, y + 17 * S, C.white, fontBlack)
   local sub = 'SESSION BEST'
-  text(sub, 13 * S, x + w - 14 * S - textW(sub, 13 * S, fontReg), y + 13 * S, C.grey, fontReg)
+  text(sub, 12 * S, x + w - 14 * S - textW(sub, 12 * S, fontReg), y + 20 * S, C.grey, fontReg)
 
   local function row(i, r, ry)
-    if r.me then rect(x + 6 * S, ry - 3 * S, x + w - 6 * S, ry + rowH - 4 * S, withA(C.yellow, 0.16), 4 * S) end
+    if r.me then para(x + 6 * S, ry - 3 * S, x + w - 12 * S, ry + rowH - 4 * S, 6 * S, withA(C.yellow, 0.16)) end
     local rankC = i == 1 and C.yellow or (r.me and C.white or C.grey)
-    text(tostring(i), 16 * S, x + 14 * S, ry, rankC)
-    local name = utf8Cut(r.name or '?', 16)
-    text(name, 16 * S, x + 42 * S, ry, C.white, fontReg)
+    text(tostring(i), 16 * S, x + 16 * S, ry, rankC, fontBlack)
+    text(utf8Cut(r.name or '?', 16), 16 * S, x + 44 * S, ry, C.white, fontReg)
     local bestStr = fmt(r.best)
-    text(bestStr, 16 * S, x + w - 14 * S - textW(bestStr, 16 * S), ry, i == 1 and C.yellow or C.white)
+    text(bestStr, 16 * S, x + w - 16 * S - textW(bestStr, 16 * S, fontBlack), ry, i == 1 and C.yellow or C.white, fontBlack)
     if r.live and r.current > 0 then
       local liveStr = fmt(r.current)
-      local lx = x + w - 14 * S - textW(bestStr, 16 * S) - 14 * S - textW(liveStr, 13 * S, fontReg)
-      ui.drawCircleFilled(vec2(lx - 9 * S, ry + 10 * S), 3.5 * S, C.red)
+      local lx = x + w - 16 * S - textW(bestStr, 16 * S, fontBlack) - 14 * S - textW(liveStr, 13 * S, fontReg)
+      local pulse = 0.55 + 0.45 * math.sin(clock * 6)
+      ui.drawCircleFilled(vec2(lx - 9 * S, ry + 10 * S), 3.5 * S, withA(C.red, pulse))
       text(liveStr, 13 * S, lx, ry + 2 * S, C.grey, fontReg)
     end
   end
 
-  local ry = y + 44 * S
+  -- rows glide to their new place when the order changes
+  local base = y + 52 * S
+  local seen = {}
   for i = 1, shown do
-    row(i, rows[i], ry)
-    ry = ry + rowH
+    local r = rows[i]
+    local target = base + (i - 1) * rowH
+    rowY[r.idx] = rowY[r.idx] and approach(rowY[r.idx], target, 10, dt) or target
+    seen[r.idx] = true
+    row(i, r, rowY[r.idx])
   end
-  if extraMe then row(myRank, rows[myRank], ry) end
+  if extraMe then row(myRank, rows[myRank], base + shown * rowH) end
+  for k in pairs(rowY) do if not seen[k] then rowY[k] = nil end end
 end
 
 function script.drawUI()
@@ -673,7 +944,7 @@ function script.drawUI()
   ui.beginTransparentWindow('corsaOvertakeHud', vec2(0, 0), screen, true)
   panelRects = {}
   if stored.showHud then drawScorePanel(S, dt, screen) end
-  if stored.showBoard then drawBoard(S, screen) end
+  if stored.showBoard then drawBoard(S, dt, screen) end
   drawMilestone(S, dt, screen)
   handleDrag(screen)
   ui.endTransparentWindow()
