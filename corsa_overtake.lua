@@ -1,5 +1,5 @@
 --[[
-  CORSA OVERTAKE  v2.2
+  CORSA OVERTAKE  v2.3
   Overtake scoring for AssettoServer traffic servers (CSP online script).
 
   Load it from the server's csp_extra_options.ini:
@@ -46,6 +46,9 @@ local CFG = {
   SHOULDER_DIST      = 2.5,   -- metres from the nearest traffic lane centre that counts as shoulder
   SHOULDER_TIME      = 3,     -- seconds allowed on the shoulder before the run resets
   OFFROAD_DIST       = 7,     -- further than this from any lane (ramps, parking areas): rule ignored
+  -- SCORE TO BEAT: the server record is shared between every rig and kept between visits.
+  -- To wipe it for everyone (new month, new season), raise this number by 1 and re-upload.
+  RECORD_SEASON      = 1,
 }
 
 ---------------------------------------------------------------------------
@@ -134,6 +137,9 @@ local stored = ac.storage {
   scoreScale = 1,      -- 10 once old personal bests have been converted to the x10 scoring
   dayKey = '',         -- date|driver name of the saved best below
   dayBest = 0,         -- best banked run today for that driver on this rig (survives rejoining)
+  showRecord = true,
+  recX = -1, recY = -1,
+  recSeason = 0, recScore = 0, recName = '', recCar = '',   -- the server record (score to beat)
 }
 if (tonumber(stored.scoreScale) or 1) < 10 then
   stored.allTimeBest = math.floor((tonumber(stored.allTimeBest) or 0) * 10)
@@ -253,6 +259,50 @@ if CFG.SCORETRACKER then
 end
 
 ---------------------------------------------------------------------------
+-- SCORE TO BEAT (server record)
+-- There is no server database, so every rig remembers the record and passes it on:
+-- whoever has the highest known record re-announces it, so a rig that joins later
+-- learns it within a few seconds, and it survives when everyone leaves.
+---------------------------------------------------------------------------
+if (tonumber(stored.recSeason) or 0) ~= CFG.RECORD_SEASON then
+  stored.recScore, stored.recName, stored.recCar = 0, '', ''
+  stored.recSeason = CFG.RECORD_SEASON
+end
+local rec = { pulse = 0, lastSent = -10, startedAt = nil }
+local function recScore() return tonumber(stored.recScore) or 0 end
+local function myCarName()
+  local ok, n = pcall(ac.getCarName, 0)
+  if ok and n and n ~= '' then return n end
+  return tostring(ac.getCarID(0) or '')
+end
+local announceRecord   -- set in the drawing section (big banner)
+local recordEvent
+local function sendRecord(fresh)
+  if recScore() <= 0 then return end
+  rec.lastSent = clock
+  recordEvent({ season = CFG.RECORD_SEASON, score = recScore(), name = stored.recName, car = stored.recCar, fresh = fresh and 1 or 0 }, true)
+end
+recordEvent = ac.OnlineEvent({
+  ac.StructItem.key('corsaRecord_v1'),
+  season = ac.StructItem.int32(),
+  score = ac.StructItem.int32(),
+  name = ac.StructItem.string(32),
+  car = ac.StructItem.string(48),
+  fresh = ac.StructItem.byte(),
+}, function(sender, data)
+  if sender == nil or sender.index == 0 then return end
+  if (tonumber(data.season) or 0) ~= CFG.RECORD_SEASON then return end
+  local sc = tonumber(data.score) or 0
+  if sc > recScore() then
+    stored.recScore, stored.recName, stored.recCar = sc, tostring(data.name or '?'), tostring(data.car or '')
+    rec.pulse = 1
+    if (tonumber(data.fresh) or 0) == 1 and announceRecord then announceRecord(sc, stored.recName, false) end
+  elseif sc < recScore() and clock - rec.lastSent > 2 then
+    sendRecord(false)    -- they know an older record: tell them the current one
+  end
+end)
+
+---------------------------------------------------------------------------
 -- RUN FLOW
 ---------------------------------------------------------------------------
 local function startRun()
@@ -268,6 +318,7 @@ local function startRun()
   run.milestoneIndex = 1
   run.peakCombo = 1
   run.peakScore = 0
+  run.recAlert = false
   run.lives = CFG.LIVES
   run.lastHit = -10
   displayScore = 0
@@ -318,7 +369,16 @@ local function endRun(reason)
     elseif newSession then
       addPopup(final, 'SESSION BEST', C.green, true)
     end
-    if CFG.CHAT_ON_BANK_MIN > 0 and final >= CFG.CHAT_ON_BANK_MIN then
+    local isRecord = final > recScore()
+    if isRecord then
+      stored.recScore = final
+      stored.recName = utf8Cut(tostring(ac.getDriverName(0) or '?'), 15)
+      stored.recCar = utf8Cut(myCarName(), 22)
+      rec.pulse = 1
+      sendRecord(true)
+      if announceRecord then announceRecord(final, stored.recName, true) end
+      ac.sendChatMessage('NEW SERVER RECORD: ' .. fmt(final) .. ' pts in the ' .. stored.recCar)
+    elseif CFG.CHAT_ON_BANK_MIN > 0 and final >= CFG.CHAT_ON_BANK_MIN then
       ac.sendChatMessage('scored ' .. fmt(final) .. ' pts (x' .. string.format('%.1f', run.peakCombo) .. ' peak combo)')
     end
     if trackerEvent then
@@ -439,7 +499,12 @@ local function registerPass(kind, lat, speed, side)
   local pts = math.ceil(CFG.BASE_POINTS * speedMult * closeMult * run.combo)
   run.score = run.score + pts
   run.peakScore = math.max(run.peakScore or 0, run.score)
-  if not bestAlerted and sessionBest > 0 and run.score > sessionBest then
+  if not run.recAlert and recScore() > 0 and run.score > recScore() then
+    run.recAlert = true
+    bestAlerted = true
+    rec.pulse = 1
+    setStatus('ON RECORD PACE  ·  STAY OFF THE SHOULDER', C.green, 5)
+  elseif not bestAlerted and sessionBest > 0 and run.score > sessionBest then
     bestAlerted = true
     setStatus('NEW BEST  ·  KEEP GOING', C.green, 4)
   end
@@ -610,6 +675,8 @@ function script.update(dt)
   end
 
   sendScore(false)
+  if not rec.startedAt then rec.startedAt = clock end
+  if clock - rec.startedAt > 3 and clock - rec.lastSent > 15 then sendRecord(false) end
 end
 
 ---------------------------------------------------------------------------
@@ -695,7 +762,9 @@ local function handleDrag(screen)
     local r = panelRects[drag.panel]
     local nx = clamp(m.x - drag.ox, 0, screen.x - r.w)
     local ny = clamp(m.y - drag.oy, 0, screen.y - r.h)
-    if drag.panel == 'score' then stored.scoreX, stored.scoreY = nx, ny else stored.boardX, stored.boardY = nx, ny end
+    if drag.panel == 'score' then stored.scoreX, stored.scoreY = nx, ny
+    elseif drag.panel == 'record' then stored.recX, stored.recY = nx, ny
+    else stored.boardX, stored.boardY = nx, ny end
   elseif not down and drag.panel then
     drag.panel = nil
   end
@@ -1023,11 +1092,17 @@ local function drawMilestone(S, dt, screen)
   if not milestone then return end
   milestone.age = milestone.age + dt
   local t = milestone.age
-  if t > 2.1 then milestone = nil; return end
-  local inT, outT = easeOut(t / 0.32), easeInOut((t - 1.7) / 0.4)
+  local dur = milestone.dur or 2.1
+  if t > dur then milestone = nil; return end
+  local inT, outT = easeOut(t / 0.32), easeInOut((t - dur + 0.4) / 0.4)
   local bw, bh, sk = 560 * S, 96 * S, 30 * S
   local cx = screen.x / 2 + (1 - inT) * -(screen.x * 0.7) + outT * (screen.x * 0.7)
   local cy = screen.y * 0.1
+  -- never cover the score-to-beat panel: drop below it if they would meet
+  local r = panelRects.record
+  if r and r.x < cx + bw / 2 + sk and r.x + r.w > cx - bw / 2 and r.y < cy + bh / 2 + 12 * S and r.y + r.h > cy - bh / 2 - 12 * S then
+    cy = r.y + r.h + bh / 2 + 16 * S
+  end
   local x1, y1 = cx - bw / 2, cy - bh / 2
 
   -- speed lines trailing the banner
@@ -1051,11 +1126,89 @@ local function drawMilestone(S, dt, screen)
       end
     end
   end
-  text('MILESTONE', 15 * S, x1 + sk + 26 * S, y1 + 10 * S, C.black, fontBold)
+  local title = milestone.title or 'MILESTONE'
+  text(title, fit(title, 15 * S, bw - sk - 90 * S, fontBold), x1 + sk + 26 * S, y1 + 10 * S, C.black, fontBold)
   local ns = 58 * S
   text(milestone.text, ns, x1 + sk * 0.5 + 24 * S, y1 + 24 * S, C.black, fontBlack)
   local nw = textW(milestone.text, ns, fontBlack)
   text('PTS', 18 * S, x1 + sk * 0.5 + 34 * S + nw, y1 + 24 * S + ns - 28 * S, C.black, fontBold)
+end
+
+---------------------------------------------------------------------------
+-- SCORE TO BEAT PANEL
+---------------------------------------------------------------------------
+announceRecord = function(score, name, mine)
+  milestone = {
+    title = mine and 'YOU SET A NEW SERVER RECORD' or ('NEW SERVER RECORD  ·  ' .. name),
+    text = fmt(score), age = 0, dur = 3.6,
+  }
+end
+
+local function drawCrown(cx, cy, r, color)
+  rect(cx - r, cy + 0.25 * r, cx + r, cy + 0.75 * r, color, 1)
+  ui.drawTriangleFilled(vec2(cx - r, cy + 0.3 * r), vec2(cx - r, cy - 0.75 * r), vec2(cx - 0.3 * r, cy + 0.3 * r), color)
+  ui.drawTriangleFilled(vec2(cx - 0.55 * r, cy + 0.3 * r), vec2(cx, cy - r), vec2(cx + 0.55 * r, cy + 0.3 * r), color)
+  ui.drawTriangleFilled(vec2(cx + 0.3 * r, cy + 0.3 * r), vec2(cx + r, cy - 0.75 * r), vec2(cx + r, cy + 0.3 * r), color)
+end
+
+local function drawRecord(S, dt, screen)
+  local w, h = 400 * S, 72 * S
+  local x = tonumber(stored.recX) or -1
+  local y = tonumber(stored.recY) or -1
+  if x < 0 then x = (screen.x - w) / 2 end
+  if y < 0 then y = 16 * S end
+  x, y = clamp(x, 0, screen.x - w), clamp(y, 0, screen.y - h)
+  panelRects.record = { x = x, y = y, w = w, h = h }
+
+  rec.pulse = math.max(0, rec.pulse - dt * 0.5)
+  local score = recScore()
+  local runScore = run.active and run.score or 0
+  local beating = score > 0 and runScore > score
+  local accent = beating and C.green or C.yellow
+
+  -- glow when the record has just changed
+  if rec.pulse > 0 then
+    local g = 6 * S * rec.pulse
+    rect(x - g, y - g, x + w + g, y + h + g, withA(accent, 0.4 * rec.pulse), 12 * S + g)
+  end
+  rect(x, y, x + w, y + h, C.panel, 10 * S)
+  dragHint('record', x, y, w, h, S)
+
+  -- slanted label block on the left
+  local lw, sk = 118 * S, 14 * S
+  ui.pushClipRect(vec2(x, y), vec2(x + w, y + h))
+  para(x - sk, y, x + lw, y + h, sk, accent)
+  ui.popClipRect()
+  drawCrown(x + 24 * S, y + h * 0.5, 11 * S, C.black)
+  local l1 = beating and 'ON RECORD' or 'SCORE'
+  local l2 = beating and 'PACE' or 'TO BEAT'
+  text(l1, fit(l1, 14 * S, lw - 50 * S, fontBlack), x + 42 * S, y + h * 0.5 - 17 * S, C.black, fontBlack)
+  text(l2, fit(l2, 14 * S, lw - 50 * S, fontBlack), x + 42 * S, y + h * 0.5 + 1 * S, C.black, fontBlack)
+
+  -- the record itself
+  local nx, nMax = x + lw + 22 * S, w - lw - 40 * S
+  if score <= 0 then
+    text('NO RECORD YET', fit('NO RECORD YET', 24 * S, nMax, fontBlack), nx, y + 12 * S, C.white, fontBlack)
+    text('BE THE FIRST TO SET ONE', fit('BE THE FIRST TO SET ONE', 12 * S, nMax, fontBold), nx, y + 44 * S, C.grey, fontBold)
+  else
+    local num = fmt(score)
+    local ns = fit(num .. ' PTS', 30 * S, nMax, fontBlack)
+    local pop = 1 + 0.12 * rec.pulse
+    text(num, ns * pop, nx, y + 8 * S - (pop - 1) * 12 * S, beating and C.grey or C.white, fontBlack)
+    text('PTS', ns * 0.45, nx + textW(num, ns * pop, fontBlack) + 6 * S, y + 8 * S + ns * 0.55, C.grey, fontBold)
+    local who = tostring(stored.recName or '?')
+    local car = tostring(stored.recCar or '')
+    local line = car ~= '' and (who .. '  ·  ' .. car) or who
+    text(line, fit(line, 12 * S, nMax, fontBold), nx, y + 46 * S, accent, fontBold)
+  end
+
+  -- your run against the record
+  if run.active and score > 0 then
+    local f = sat(runScore / score)
+    local bx1, bx2, by = x + lw + 4 * S, x + w - 12 * S, y + h - 7 * S
+    rect(bx1, by, bx2, by + 3 * S, C.dark, 2 * S)
+    rect(bx1, by, bx1 + (bx2 - bx1) * f, by + 3 * S, accent, 2 * S)
+  end
 end
 
 ---------------------------------------------------------------------------
@@ -1154,6 +1307,7 @@ function script.drawUI()
   panelRects = {}
   if stored.showHud then drawScorePanel(S, dt, screen) end
   if stored.showBoard then drawBoard(S, dt, screen) end
+  if stored.showRecord then drawRecord(S, dt, screen) end
   drawMilestone(S, dt, screen)
   handleDrag(screen)
   ui.endTransparentWindow()
@@ -1165,12 +1319,14 @@ end
 ui.registerOnlineExtra(ui.Icons.CarFront, 'Corsa Overtake settings', nil, function()
   if ui.checkbox('Show score HUD', stored.showHud) then stored.showHud = not stored.showHud end
   if ui.checkbox('Show leaderboard', stored.showBoard) then stored.showBoard = not stored.showBoard end
+  if ui.checkbox('Show score to beat', stored.showRecord) then stored.showRecord = not stored.showRecord end
   stored.scale = ui.slider('##corsaScale', tonumber(stored.scale) or 1, 0.6, 2, 'HUD size: %.2f')
   if ui.button('Reset HUD positions') then
     stored.scoreX, stored.scoreY, stored.boardX, stored.boardY = -1, -1, -1, -1
+    stored.recX, stored.recY = -1, -1
   end
   if ui.button('Reset personal best') then stored.allTimeBest = 0 end
-  ui.text('Tip: drag either panel with the mouse to move it.')
+  ui.text('Tip: drag any panel with the mouse to move it.')
   local lm = lanes.state == 'ready' and ('loaded (' .. lanes.segs .. ' segments)') or lanes.state
   ui.text('Shoulder rule lane map: ' .. lm)
   if ui.checkbox('Show lane distance (for tuning)', stored.debugLanes) then stored.debugLanes = not stored.debugLanes end
