@@ -36,7 +36,7 @@ local CFG = {
   CHAT_ON_BANK_MIN   = 2000,  -- post banked runs at or above this to the chat (0 = off)
   SCORETRACKER       = false, -- true = also send runs to ScoreTrackerPlugin (server plugin)
   -- Raw GitHub link to corsa_wordmark.png (upload it next to this script). Empty = text logo.
-  LOGO_URL           = '',
+  LOGO_URL           = 'https://raw.githubusercontent.com/freered9855-sudo/corsa_overtake/refs/heads/main/corsa_wordmark.png',
 }
 
 ---------------------------------------------------------------------------
