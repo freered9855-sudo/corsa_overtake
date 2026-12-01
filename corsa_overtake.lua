@@ -1,5 +1,5 @@
 --[[
-  CORSA OVERTAKE  v1.0
+  CORSA OVERTAKE  v1.1
   Overtake scoring for AssettoServer traffic servers (CSP online script).
 
   Load it from the server's csp_extra_options.ini:
@@ -20,8 +20,14 @@ local CFG = {
   BANK_DELAY         = 3,     -- seconds under MIN_SPEED before the run is banked
   CRASH_BANKS_SCORE  = false, -- false = a crash loses the whole run (No Hesi style)
   BASE_POINTS        = 10,    -- points for one plain overtake at combo 1x
-  CLOSE_DIST         = 3.0,   -- metres (centre to centre) for a CLOSE pass
-  VERY_CLOSE_DIST    = 2.4,   -- metres for a NEAR MISS pass
+  -- How close you were when side by side (metres, centre of your car to centre of theirs, sideways).
+  -- A car is ~1.85 m wide and a lane ~3.5 m, so a car in the next lane sits ~3.5 m away.
+  NEAR_MISS_LAT      = 2.3,   -- <= this: NEAR MISS   (~0.4 m gap)      x3 points, combo +3
+  CLOSE_LAT          = 3.0,   -- <= this: CLOSE PASS  (~1.1 m gap)      x1.75 points, combo +2
+  NORMAL_LAT         = 4.2,   -- <= this: OVERTAKE    (next lane)       x1 points, combo +1
+  FAR_LAT            = 6.0,   -- <= this: FAR PASS    (lane and a half) x0.25 points, no combo
+                              -- >  this: not counted at all
+  FAR_MULT           = 0.25,
   COMBO_TIME         = 5,     -- seconds the combo lasts without a new pass
   COMBO_DROP_STEP    = 0.5,   -- seconds between combo drops once the timer runs out
   SPLIT_WINDOW       = 1.0,   -- seconds: two passes on opposite sides = SPLIT
@@ -266,20 +272,25 @@ local function endRun(reason)
   sendScore(true)
 end
 
-local function registerPass(kind, dist, speed, side)
+local function registerPass(kind, lat, speed, side)
   local speedMult = 1 + clamp((speed - CFG.MIN_SPEED) / 120, 0, 1.5)
   local closeMult, comboAdd, label, color = 1, 1, 'OVERTAKE', C.white
+  local far = false
 
   if kind == 'oncoming' then
     closeMult, comboAdd, label, color = 2, 2, 'ONCOMING NEAR MISS', C.blue
-  elseif dist < CFG.VERY_CLOSE_DIST then
-    closeMult, comboAdd, label, color = 2, 3, 'NEAR MISS', C.orange
-  elseif dist < CFG.CLOSE_DIST then
-    closeMult, comboAdd, label, color = 1.5, 2, 'CLOSE PASS', C.yellow
+  elseif lat > CFG.FAR_LAT then
+    return                                   -- too far away: doesn't count
+  elseif lat > CFG.NORMAL_LAT then
+    closeMult, comboAdd, label, color, far = CFG.FAR_MULT, 0, 'FAR PASS', C.grey, true
+  elseif lat <= CFG.NEAR_MISS_LAT then
+    closeMult, comboAdd, label, color = 3, 3, 'NEAR MISS', C.orange
+  elseif lat <= CFG.CLOSE_LAT then
+    closeMult, comboAdd, label, color = 1.75, 2, 'CLOSE PASS', C.yellow
   end
 
-  -- lane split: two passes on opposite sides in quick succession
-  if kind == 'pass' and clock - run.lastPassTime < CFG.SPLIT_WINDOW and side ~= 0 and run.lastPassSide ~= 0 and side ~= run.lastPassSide then
+  -- lane split: two counted passes on opposite sides in quick succession
+  if not far and kind == 'pass' and clock - run.lastPassTime < CFG.SPLIT_WINDOW and side ~= 0 and run.lastPassSide ~= 0 and side ~= run.lastPassSide then
     closeMult = closeMult + 1
     comboAdd = comboAdd + 2
     label, color = 'LANE SPLIT', C.pink
@@ -289,15 +300,18 @@ local function registerPass(kind, dist, speed, side)
   run.score = run.score + pts
   run.combo = run.combo + comboAdd
   run.peakCombo = math.max(run.peakCombo, run.combo)
-  run.comboTimer = CFG.COMBO_TIME
-  run.dropTimer = 0
   run.passes = run.passes + 1
-  if kind == 'pass' then run.lastPassTime, run.lastPassSide = clock, side end
+  if not far then
+    -- only real passes keep the combo alive; far passes don't
+    run.comboTimer = CFG.COMBO_TIME
+    run.dropTimer = 0
+    if kind == 'pass' then run.lastPassTime, run.lastPassSide = clock, side end
+    comboPulse = 1
+  end
 
   addPopup(pts, label, color, closeMult >= 2)
   if closeMult >= 1.5 then burst(closeMult >= 2 and 26 or 12, color) end
-  scorePulse = 1
-  comboPulse = 1
+  scorePulse = far and 0.3 or 1
 
   local m = CFG.MILESTONES[run.milestoneIndex]
   if m and run.score >= m then
@@ -362,28 +376,34 @@ function script.update(dt)
       local d = dist3(car.position, player.position)
       if d < CFG.DETECT_RADIUS then
         if not st.near then
-          st.near, st.maxPosDot, st.passed, st.minDist, st.nearMiss = true, -1, false, d, false
+          st.near, st.maxPosDot, st.passed, st.minLat, st.nearMiss = true, -1, false, 99, false
         end
-        st.minDist = math.min(st.minDist, d)
+        local rel = { x = car.position.x - player.position.x, y = car.position.y - player.position.y, z = car.position.z - player.position.z }
+        -- sideways and lengthways offset relative to the player's heading (flat, ignores height)
+        local fx, fz = lookP.x, lookP.z
+        local fl = math.max(0.001, math.sqrt(fx * fx + fz * fz))
+        fx, fz = fx / fl, fz / fl
+        local lon = rel.x * fx + rel.z * fz
+        local lat = math.abs(rel.x * fz - rel.z * fx)
+        if math.abs(lon) < 5 then st.minLat = math.min(st.minLat, lat) end   -- side by side
         local along = dot3(car.look, lookP) > 0.2
 
         if run.active then
           if not along then
             -- oncoming traffic near miss
-            if not st.nearMiss and d < CFG.CLOSE_DIST then
+            if not st.nearMiss and math.abs(lon) < 5 and lat <= CFG.CLOSE_LAT then
               st.nearMiss = true
-              registerPass('oncoming', d, speed, 0)
+              registerPass('oncoming', lat, speed, 0)
             end
           elseif not st.passed then
-            local rel = { x = car.position.x - player.position.x, y = car.position.y - player.position.y, z = car.position.z - player.position.z }
             local len = math.max(0.001, math.sqrt(rel.x * rel.x + rel.y * rel.y + rel.z * rel.z))
             local posDot = dot3(rel, car.look) / len
             st.maxPosDot = math.max(st.maxPosDot, posDot)
             if posDot < -0.5 and st.maxPosDot > 0.5 then
               st.passed = true
               -- which side did we pass on? (sign of the lateral offset)
-              local sideVal = rel.x * lookP.z - rel.z * lookP.x
-              registerPass('pass', st.minDist, speed, sideVal > 0 and 1 or -1)
+              local sideVal = rel.x * fz - rel.z * fx
+              registerPass('pass', st.minLat < 99 and st.minLat or lat, speed, sideVal > 0 and 1 or -1)
             end
           end
         end
