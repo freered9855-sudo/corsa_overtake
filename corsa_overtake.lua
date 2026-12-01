@@ -1,5 +1,5 @@
 --[[
-  CORSA OVERTAKE  v2.0
+  CORSA OVERTAKE  v2.2
   Overtake scoring for AssettoServer traffic servers (CSP online script).
 
   Load it from the server's csp_extra_options.ini:
@@ -17,12 +17,13 @@
 ---------------------------------------------------------------------------
 local CFG = {
   MIN_SPEED          = 80,    -- km/h needed to score; a run starts when you pass it
-  BANK_DELAY         = 3,     -- seconds under MIN_SPEED before the run is banked
-  CRASH_BANKS_SCORE  = false, -- false = the last crash loses the whole run
+  BANK_DELAY         = 3,     -- seconds under MIN_SPEED before the run ends and is saved
+  CRASH_BANKS_SCORE  = true,  -- true = a crash still saves the highest score the run reached (shoulder resets never save)
   LIVES              = 2,     -- hits allowed per run: every hit but the last costs a share of the score
   HIT_LOSS           = 0.5,   -- share of the run score lost on a non-final hit (0.5 = 50%)
   HIT_COOLDOWN       = 1.5,   -- seconds after a hit before another one counts (one impact = one hit)
-  BASE_POINTS        = 10,    -- points for one plain overtake at combo 1x
+  HIT_CLEAR_TIME     = 0.4,   -- seconds of no contact before a new hit can count (one long scrape = one hit)
+  BASE_POINTS        = 100,   -- points for one plain overtake at combo 1x
   -- How close you were when side by side (metres, centre of your car to centre of theirs, sideways).
   -- A car is ~1.85 m wide and a lane ~3.5 m, so a car in the next lane sits ~3.5 m away.
   NEAR_MISS_LAT      = 2.3,   -- <= this: NEAR MISS   (~0.4 m gap)      x3 points, combo +3
@@ -35,8 +36,8 @@ local CFG = {
   COMBO_DROP_STEP    = 0.5,   -- seconds between combo drops once the timer runs out
   SPLIT_WINDOW       = 1.0,   -- seconds: two passes on opposite sides = SPLIT
   DETECT_RADIUS      = 12,    -- metres around you where cars are tracked
-  MILESTONES         = { 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000 },
-  CHAT_ON_BANK_MIN   = 2000,  -- post banked runs at or above this to the chat (0 = off)
+  MILESTONES         = { 50000, 100000, 250000, 500000, 1000000, 2500000, 5000000, 10000000 },
+  CHAT_ON_BANK_MIN   = 20000, -- post banked runs at or above this to the chat (0 = off)
   SCORETRACKER       = false, -- true = also send runs to ScoreTrackerPlugin (server plugin)
   -- Raw GitHub link to corsa_wordmark.png (upload it next to this script). Empty = text logo.
   LOGO_URL           = 'https://raw.githubusercontent.com/freered9855-sudo/corsa_overtake/refs/heads/main/corsa_wordmark.png',
@@ -130,7 +131,14 @@ local stored = ac.storage {
   showBoard = true,
   allTimeBest = 0,
   debugLanes = false,
+  scoreScale = 1,      -- 10 once old personal bests have been converted to the x10 scoring
+  dayKey = '',         -- date|driver name of the saved best below
+  dayBest = 0,         -- best banked run today for that driver on this rig (survives rejoining)
 }
+if (tonumber(stored.scoreScale) or 1) < 10 then
+  stored.allTimeBest = math.floor((tonumber(stored.allTimeBest) or 0) * 10)
+  stored.scoreScale = 10
+end
 
 ---------------------------------------------------------------------------
 -- RUN STATE
@@ -151,7 +159,13 @@ local run = {
   lives = 2,
   lastHit = -10,
 }
+local function todayKey()
+  local ok, d = pcall(os.date, '%Y-%m-%d')
+  return (ok and d or 'today') .. '|' .. tostring(ac.getDriverName(0) or '')
+end
 local sessionBest = 0
+if stored.dayKey == todayKey() then sessionBest = tonumber(stored.dayBest) or 0 end
+local bestAlerted = false
 local displayScore = 0
 local clock = 0
 local carsState = {}
@@ -199,7 +213,7 @@ local board = {}          -- [carIndex] = { best, current, combo, live, seen }
 local lastSent = { best = -1, current = -1, live = -1, t = -10 }
 
 local scoreEvent = ac.OnlineEvent({
-  ac.StructItem.key('corsaOvertake_v1'),
+  ac.StructItem.key('corsaOvertake_v3'),
   best = ac.StructItem.int32(),
   current = ac.StructItem.int32(),
   combo = ac.StructItem.float(),
@@ -220,7 +234,8 @@ local function sendScore(force)
   local live = run.active and 1 or 0
   if not force then
     if clock - lastSent.t < 1 then return end
-    if lastSent.best == sessionBest and lastSent.current == cur and lastSent.live == live then return end
+    -- resend every 10 s even when nothing changed, so players who join later still see everyone
+    if lastSent.best == sessionBest and lastSent.current == cur and lastSent.live == live and clock - lastSent.t < 10 then return end
   end
   lastSent.best, lastSent.current, lastSent.live, lastSent.t = sessionBest, cur, live, clock
   scoreEvent({ best = sessionBest, current = cur, combo = run.combo, live = live }, true)
@@ -252,16 +267,20 @@ local function startRun()
   run.lastPassTime = -10
   run.milestoneIndex = 1
   run.peakCombo = 1
+  run.peakScore = 0
   run.lives = CFG.LIVES
   run.lastHit = -10
   displayScore = 0
+  bestAlerted = false
   fx.intro = 0
   setStatus('RUN STARTED', C.yellow, 2)
 end
 
 local function endRun(reason)
   if not run.active then return end
-  local final = math.floor(run.score)
+  -- what gets saved: the highest score this run reached (so a hit or crash never lowers it)
+  local final = math.floor(math.max(run.score, run.peakScore or 0))
+  if reason == 'shoulder' then final = math.floor(run.score) end
   local banked = reason == 'banked' or (reason == 'crash' and CFG.CRASH_BANKS_SCORE)
   run.active = false
 
@@ -269,24 +288,28 @@ local function endRun(reason)
     crashFlash = 1
     fx.shake = 0.6
     if final > 0 then fx.stamp = { text = 'SHOULDER', color = C.orange, age = 0 } end
-    setStatus('SHOULDER  ·  RUN LOST (' .. fmt(final) .. ')', C.orange, 4)
+    setStatus('SHOULDER  ·  ' .. fmt(final) .. ' NOT SAVED', C.orange, 4)
   elseif reason == 'crash' then
     crashFlash = 1
     fx.shake = 1
     if final > 0 then fx.stamp = { text = banked and 'CRASHED' or 'RUN LOST', color = C.red, age = 0 } end
     if banked then
-      setStatus('CRASHED  ·  BANKED ' .. fmt(final), C.red, 4)
+      setStatus('CRASHED  ·  SAVED ' .. fmt(final), C.red, 4)
     else
-      setStatus('CRASHED  ·  RUN LOST (' .. fmt(final) .. ')', C.red, 4)
+      setStatus('CRASHED  ·  ' .. fmt(final) .. ' NOT SAVED', C.red, 4)
     end
   else
-    setStatus('RUN BANKED  ·  ' .. fmt(final), C.green, 4)
-    if final > 0 then fx.stamp = { text = 'BANKED', color = C.yellow, age = 0 } end
+    setStatus('RUN SAVED  ·  ' .. fmt(final), C.green, 4)
+    if final > 0 then fx.stamp = { text = 'SAVED', color = C.yellow, age = 0 } end
   end
 
   if banked and final > 0 then
     local newSession = final > sessionBest
-    if newSession then sessionBest = final end
+    if newSession then
+      sessionBest = final
+      stored.dayKey = todayKey()
+      stored.dayBest = final
+    end
     if final > (tonumber(stored.allTimeBest) or 0) then
       stored.allTimeBest = final
       fx.pbPulse = 1
@@ -296,7 +319,7 @@ local function endRun(reason)
       addPopup(final, 'SESSION BEST', C.green, true)
     end
     if CFG.CHAT_ON_BANK_MIN > 0 and final >= CFG.CHAT_ON_BANK_MIN then
-      ac.sendChatMessage('banked ' .. fmt(final) .. ' pts (x' .. string.format('%.1f', run.peakCombo) .. ' peak combo)')
+      ac.sendChatMessage('scored ' .. fmt(final) .. ' pts (x' .. string.format('%.1f', run.peakCombo) .. ' peak combo)')
     end
     if trackerEvent then
       trackerEvent({ Score = final, Multiplier = math.floor(run.peakCombo), Car = ac.getCarID(0) }, false, 255)
@@ -415,6 +438,11 @@ local function registerPass(kind, lat, speed, side)
 
   local pts = math.ceil(CFG.BASE_POINTS * speedMult * closeMult * run.combo)
   run.score = run.score + pts
+  run.peakScore = math.max(run.peakScore or 0, run.score)
+  if not bestAlerted and sessionBest > 0 and run.score > sessionBest then
+    bestAlerted = true
+    setStatus('NEW BEST  ·  KEEP GOING', C.green, 4)
+  end
   local oldCombo = run.combo
   run.combo = run.combo + comboAdd
   for _, t in ipairs(COMBO_TIERS) do
@@ -449,6 +477,7 @@ end
 -- UPDATE (game logic)
 ---------------------------------------------------------------------------
 local crashCooldown = 0
+local wasTouching, lastContact = false, -10
 
 function script.update(dt)
   clock = clock + dt
@@ -471,7 +500,11 @@ function script.update(dt)
   if crashCooldown > 0 then crashCooldown = crashCooldown - dt end
 
   -- crash detection (any contact: wall or car). Every hit but the last costs HIT_LOSS of the run.
-  if run.active and player.collisionDepth > 0 and clock - run.startedAt > 0.5 and clock - run.lastHit > CFG.HIT_COOLDOWN then
+  local touching = player.collisionDepth > 0
+  if touching then lastContact = clock end
+  local newHit = touching and not wasTouching
+  wasTouching = touching or (clock - lastContact < CFG.HIT_CLEAR_TIME)
+  if run.active and newHit and clock - run.startedAt > 0.5 and clock - run.lastHit > CFG.HIT_COOLDOWN then
     run.lastHit = clock
     run.lives = run.lives - 1
     if run.lives <= 0 then
@@ -884,7 +917,7 @@ local function drawScorePanel(S, dt, screen)
     line = string.format('ON THE SHOULDER  ·  NO POINTS  ·  RESET IN %.1fs', math.max(0, CFG.SHOULDER_TIME - shoulder.timer))
     lc = (math.floor(clock * 6) % 2 == 0) and C.orange or C.red
   elseif run.active and run.slowTimer > 0 then
-    line = string.format('BELOW %d KM/H  ·  BANKING IN %.1fs', CFG.MIN_SPEED, math.max(0, CFG.BANK_DELAY - run.slowTimer))
+    line = string.format('BELOW %d KM/H  ·  RUN ENDS IN %.1fs', CFG.MIN_SPEED, math.max(0, CFG.BANK_DELAY - run.slowTimer))
     lc = C.orange
   elseif status.t > 0 then
     line, lc = status.text, status.color
@@ -1071,7 +1104,7 @@ local function drawBoard(S, dt, screen)
     rect(x + 14 * S + k * 4 * S, y + 22 * S - bh2, x + 17 * S + k * 4 * S, y + 22 * S, C.yellow, 1)
   end
   text('Server Leaderboard', 13 * S, x + 32 * S, y + 9 * S, C.white, fontBold)
-  local sub = 'SESSION BEST'
+  local sub = 'BEST TODAY'
   text(sub, 10 * S, x + w - 12 * S - textW(sub, 10 * S, fontBold), y + 12 * S, C.grey, fontBold)
 
   local function row(i, r, ry)
