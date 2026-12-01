@@ -1,5 +1,5 @@
 --[[
-  CORSA OVERTAKE  v1.4
+  CORSA OVERTAKE  v2.0
   Overtake scoring for AssettoServer traffic servers (CSP online script).
 
   Load it from the server's csp_extra_options.ini:
@@ -18,7 +18,10 @@
 local CFG = {
   MIN_SPEED          = 80,    -- km/h needed to score; a run starts when you pass it
   BANK_DELAY         = 3,     -- seconds under MIN_SPEED before the run is banked
-  CRASH_BANKS_SCORE  = false, -- false = a crash loses the whole run (No Hesi style)
+  CRASH_BANKS_SCORE  = false, -- false = the last crash loses the whole run
+  LIVES              = 2,     -- hits allowed per run: every hit but the last costs a share of the score
+  HIT_LOSS           = 0.5,   -- share of the run score lost on a non-final hit (0.5 = 50%)
+  HIT_COOLDOWN       = 1.5,   -- seconds after a hit before another one counts (one impact = one hit)
   BASE_POINTS        = 10,    -- points for one plain overtake at combo 1x
   -- How close you were when side by side (metres, centre of your car to centre of theirs, sideways).
   -- A car is ~1.85 m wide and a lane ~3.5 m, so a car in the next lane sits ~3.5 m away.
@@ -145,6 +148,8 @@ local run = {
   lastPassSide = 0,
   milestoneIndex = 1,
   peakCombo = 1,
+  lives = 2,
+  lastHit = -10,
 }
 local sessionBest = 0
 local displayScore = 0
@@ -173,8 +178,8 @@ local function setStatus(text, color, seconds)
   status.text, status.color, status.t = text, color or C.grey, seconds or 3
 end
 
-local function addPopup(points, label, color, big)
-  table.insert(popups, 1, { points = points, label = label, color = color or C.white, age = 0, big = big })
+local function addPopup(points, label, color, big, negative)
+  table.insert(popups, 1, { points = points, label = label, color = color or C.white, age = 0, big = big, neg = negative })
   while #popups > 5 do table.remove(popups) end
 end
 
@@ -247,6 +252,8 @@ local function startRun()
   run.lastPassTime = -10
   run.milestoneIndex = 1
   run.peakCombo = 1
+  run.lives = CFG.LIVES
+  run.lastHit = -10
   displayScore = 0
   fx.intro = 0
   setStatus('RUN STARTED', C.yellow, 2)
@@ -463,10 +470,24 @@ function script.update(dt)
   end
   if crashCooldown > 0 then crashCooldown = crashCooldown - dt end
 
-  -- crash detection (any contact: wall or car)
-  if run.active and player.collisionDepth > 0 and clock - run.startedAt > 0.5 then
-    endRun('crash')
-    crashCooldown = 2
+  -- crash detection (any contact: wall or car). Every hit but the last costs HIT_LOSS of the run.
+  if run.active and player.collisionDepth > 0 and clock - run.startedAt > 0.5 and clock - run.lastHit > CFG.HIT_COOLDOWN then
+    run.lastHit = clock
+    run.lives = run.lives - 1
+    if run.lives <= 0 then
+      endRun('crash')
+      crashCooldown = 2
+    else
+      local lost = math.floor(run.score * CFG.HIT_LOSS)
+      run.score = run.score - lost
+      run.combo = 1
+      run.comboTimer = 0
+      crashFlash = 0.7
+      fx.shake = 0.7
+      fx.stamp = { text = '-' .. math.floor(CFG.HIT_LOSS * 100 + 0.5) .. '%', color = C.orange, age = 0 }
+      if lost > 0 then addPopup(lost, 'HIT', C.red, true, true) end
+      setStatus('HIT  ·  LOST ' .. fmt(lost) .. '  ·  ' .. (run.lives == 1 and 'LAST LIFE' or (run.lives .. ' LIVES LEFT')), C.orange, 3)
+    end
   end
 
   -- shoulder rule
@@ -677,31 +698,81 @@ end
 ---------------------------------------------------------------------------
 -- SCORE PANEL
 ---------------------------------------------------------------------------
+-- shrink a text size so the string fits in maxW
+local function fit(str, size, maxW, font)
+  local w = textW(str, size, font)
+  if w > maxW and w > 0 then return size * maxW / w end
+  return size
+end
+-- draw text centred in a box, shrinking it if needed
+local function textC(str, size, cx, y, maxW, color, font)
+  size = fit(str, size, maxW, font)
+  text(str, size, cx - textW(str, size, font) / 2, y, color, font)
+  return size
+end
+
+-- multiplier box colour by combo tier (dark -> white -> blue -> purple -> orange -> Corsa yellow)
+local TIER_COLORS = {
+  { 1,  hex('#2E2E34'), C.white },
+  { 5,  hex('#4A4A52'), C.white },
+  { 10, hex('#2F6BFF'), C.white },
+  { 20, hex('#7A35FF'), C.white },
+  { 35, hex('#FF7A1A'), C.white },
+  { 60, C.yellow,       C.black },
+}
+local function tierOf(m)
+  local t = TIER_COLORS[1]
+  for _, v in ipairs(TIER_COLORS) do if m >= v[1] then t = v end end
+  return t
+end
+
+local roll = { cur = 'x1', prev = nil, t = 1 }
+local boxGlow = 0
+local hitBars = {}       -- flash timers for lost lives
+
+local function drawHeart(cx, cy, r, color)
+  ui.drawCircleFilled(vec2(cx - r * 0.5, cy - r * 0.15), r * 0.55, color)
+  ui.drawCircleFilled(vec2(cx + r * 0.5, cy - r * 0.15), r * 0.55, color)
+  ui.drawTriangleFilled(vec2(cx - r * 1.02, cy + r * 0.05), vec2(cx + r * 1.02, cy + r * 0.05), vec2(cx, cy + r * 1.05), color)
+end
+
 local function drawScorePanel(S, dt, screen)
-  local w, h = 440 * S, 178 * S
+  local w, h = 470 * S, 124 * S
+  local tabH = 24 * S
   local x = tonumber(stored.scoreX) or -1
   local y = tonumber(stored.scoreY) or -1
   if x < 0 then x = 40 * S end
   if y < 0 then y = screen.y * 0.18 end
-  x, y = clamp(x, 0, screen.x - w), clamp(y, 0, screen.y - h)
-  panelRects.score = { x = x, y = y, w = w, h = h }
+  x, y = clamp(x, 0, screen.x - w), clamp(y, tabH, screen.y - h - 40 * S)
+  panelRects.score = { x = x, y = y - tabH, w = w, h = h + tabH }
 
   local player = ac.getCar(0)
   local speed = player and player.speedKmh or 0
+  local speedMult = 1 + clamp((speed - CFG.MIN_SPEED) / 120, 0, 1.5)
 
-  -- crash shake
   fx.shake = math.max(0, fx.shake - dt * 1.8)
   x = x + math.sin(clock * 72) * 10 * S * fx.shake ^ 2
   fx.intro = fx.intro + dt
   IA = fx.intro < 1 and sat((fx.intro - 0.1) / 0.3) or 1
 
+  -- header tab: logo + OVERTAKE on the left, PB on the right
+  local lw = (CFG.LOGO_URL ~= '' and 14 * S * LOGO_ASPECT or textW('CORSA', 14 * 0.9 * S, fontBlack))
+  local tabW = 12 * S + lw + 8 * S + textW('OVERTAKE', 11 * S, fontBold) + 12 * S
+  rect(x, y - tabH, x + tabW, y + 6 * S, C.panel, 6 * S)
+  drawLogo(x + 12 * S, y - tabH + 5 * S, 14 * S, 1)
+  text('OVERTAKE', 11 * S, x + 12 * S + lw + 8 * S, y - tabH + 6 * S, C.grey, fontBold)
+  fx.pbPulse = math.max(0, fx.pbPulse - dt * 0.8)
+  local pb = 'PB ' .. fmt(tonumber(stored.allTimeBest) or 0)
+  local pbW = textW(pb, 11 * S, fontBold) + 24 * S
+  rect(x + w - pbW, y - tabH, x + w, y + 6 * S, fx.pbPulse > 0 and withA(C.yellow, 0.25 + 0.6 * fx.pbPulse) or C.panel, 6 * S)
+  text(pb, 11 * S, x + w - pbW + 12 * S, y - tabH + 6 * S, fx.pbPulse > 0 and C.white or C.grey, fontBold)
+
   -- red flash behind the panel on a crash
-  if crashFlash > 0 then rect(x - 6 * S, y - 6 * S, x + w + 6 * S, y + h + 6 * S, withA(C.red, 0.45 * crashFlash), 8 * S) end
+  if crashFlash > 0 then rect(x - 6 * S, y - 6 * S, x + w + 6 * S, y + h + 6 * S, withA(C.red, 0.45 * crashFlash), 12 * S) end
 
   -- panel body
-  rect(x, y, x + w, y + h, C.panel, 4 * S)
-  rect(x, y, x + 5 * S, y + h - 10 * S, C.yellow)
-  dragHint('score', x, y, w, h, S)
+  rect(x, y, x + w, y + h, C.panel, 10 * S)
+  dragHint('score', x, y - tabH, w, h + tabH, S)
 
   -- shoulder warning: pulsing orange frame around the panel
   if run.active and shoulder.on then
@@ -712,111 +783,103 @@ local function drawScorePanel(S, dt, screen)
     rect(x - t, y, x, y + h, bc)
     rect(x + w, y, x + w + t, y + h, bc)
   end
-  if stored.debugLanes then
-    local dl = lanes.state ~= 'ready' and ('LANE MAP ' .. string.upper(lanes.state)) or (shoulder.dist >= 0 and string.format('LANE %.1f m', shoulder.dist) or 'LANE --')
-    text(dl, 12 * S, x + 12 * S, y + h + 6 * S, shoulder.on and C.orange or C.grey, fontBold)
+
+  -----------------------------------------------------------------------
+  -- lives: heart + one bar per life
+  local lives = run.active and run.lives or CFG.LIVES
+  local heartC = lives >= CFG.LIVES and C.yellow or (lives == 1 and withA(C.red, 0.6 + 0.4 * math.sin(clock * 8)) or C.red)
+  drawHeart(x + 22 * S, y + 18 * S, 7 * S, heartC)
+  local barTop, barBot = y + 32 * S, y + h - 14 * S
+  local bh = (barBot - barTop - (CFG.LIVES - 1) * 6 * S) / CFG.LIVES
+  for i = 1, CFG.LIVES do
+    local by1 = barTop + (i - 1) * (bh + 6 * S)
+    local alive = (CFG.LIVES - i) < lives        -- bars drain from the top
+    local col = alive and C.yellow or C.dark
+    if not alive and run.active and clock - run.lastHit < 0.6 then col = withA(C.red, 1 - (clock - run.lastHit) / 0.6) end
+    rect(x + 17 * S, by1, x + 27 * S, by1 + bh, col, 3 * S)
   end
 
   -----------------------------------------------------------------------
-  -- SPEEDOMETER: outer ticks = speed, inner arc = combo timer, centre = combo
-  local gx, gy, R = x + 84 * S, y + 86 * S, 64 * S
-  local cc = comboColor(run.combo)
-  ui.drawCircleFilled(vec2(gx, gy), R + 4 * S, C.panel2)
+  local cx0, cx1 = x + 42 * S, x + w - 12 * S          -- content area
+  local boxW = 132 * S
+  local statsR = cx1 - boxW - 10 * S
 
-  -- start-up sweep (needle to the top of the scale and back) when a run starts
-  local speedF = sat(speed / GAUGE_MAX)
-  local shownF = speedF
-  if fx.intro < 0.9 then
-    local t = fx.intro / 0.9
-    shownF = t < 0.45 and easeInOut(t / 0.45) or lerp(1, speedF, easeInOut((t - 0.45) / 0.55))
-  end
-  local okSpeed = speed >= CFG.MIN_SPEED
-  local N = 41
-  for i = 0, N - 1 do
-    local f = i / (N - 1)
-    local a = gAngle(f)
-    local major = i % 5 == 0
-    local r1 = R - (major and 13 or 8) * S
-    local col = C.dark
-    if f <= shownF + 0.001 then
-      if crashFlash > 0 then col = C.red
-      elseif fx.intro < 0.9 then col = C.yellow
-      elseif not okSpeed then col = C.red
-      elseif f > 0.8 then col = C.white
-      else col = C.yellow end
-    end
-    ui.drawLine(vec2(gx + math.cos(a) * r1, gy + math.sin(a) * r1), vec2(gx + math.cos(a) * R, gy + math.sin(a) * R), col, (major and 3.4 or 2.6) * S)
-  end
-  -- minimum speed marker (white notch outside the scale)
-  local ma = gAngle(CFG.MIN_SPEED / GAUGE_MAX)
-  local mc, ms = math.cos(ma), math.sin(ma)
-  ui.drawTriangleFilled(vec2(gx + mc * (R + 3 * S) - ms * 4 * S, gy + ms * (R + 3 * S) + mc * 4 * S),
-    vec2(gx + mc * (R + 3 * S) + ms * 4 * S, gy + ms * (R + 3 * S) - mc * 4 * S),
-    vec2(gx + mc * (R + 10 * S), gy + ms * (R + 10 * S)), C.white)
-
-  -- combo timer arc, draining as the combo runs out
-  local rr = R - 22 * S
-  arc(gx, gy, rr, GA0, GA1, C.dark, 5 * S)
-  local tf = 0
-  if run.active then tf = fx.intro < 0.9 and easeInOut(fx.intro / 0.9) or sat(run.comboTimer / CFG.COMBO_TIME) end
-  if tf > 0.003 then
-    local ac2 = fx.intro < 0.9 and C.yellow or cc
-    arc(gx, gy, rr, GA0, gAngle(tf), A(ac2), 5 * S)
-    local ha = gAngle(tf)
-    local hp = vec2(gx + math.cos(ha) * rr, gy + math.sin(ha) * rr)
-    ui.drawCircleFilled(hp, 8 * S, withA(ac2, 0.25 * IA))
-    ui.drawCircleFilled(hp, 3.6 * S, A(ac2))
+  -- stat cells: SPEED multiplier, PASSES, RUN TIME
+  local cells = {
+    { string.format('x%.1f', run.active and speedMult or 1), string.format('%d KM/H', math.floor(speed)), speed >= CFG.MIN_SPEED and C.white or C.red },
+    { tostring(run.active and run.passes or 0), 'PASSES', C.white },
+    { run.active and string.format('%02d:%02d', math.floor((clock - run.startedAt) / 60), math.floor(clock - run.startedAt) % 60) or '00:00', 'RUN TIME', C.white },
+  }
+  local cw = (statsR - cx0) / #cells
+  for i, c in ipairs(cells) do
+    local ccx = cx0 + (i - 0.5) * cw
+    textC(c[1], 22 * S, ccx, y + 9 * S, cw - 10 * S, A(c[3]), fontBold)
+    textC(c[2], 10 * S, ccx, y + 37 * S, cw - 10 * S, A(C.grey), fontBold)
+    if i > 1 then rect(cx0 + (i - 1) * cw, y + 14 * S, cx0 + (i - 1) * cw + 1, y + 46 * S, C.dark) end
   end
 
-  -- centre: combo and speed
-  comboPulse = math.max(0, comboPulse - dt * 3)
+  -- multiplier box: colour by tier, fills with the combo timer, number rolls when it changes
+  local bx1, by1, bx2, by2 = cx1 - boxW, y + 10 * S, cx1, y + 54 * S
+  local tier = tierOf(run.combo)
+  local tfrac = run.active and sat(run.comboTimer / CFG.COMBO_TIME) or 0
+  rect(bx1, by1, bx2, by2, C.panel2, 7 * S)
+  rect(bx1, by1, bx2, by2, withA(tier[2], 0.45), 7 * S)
+  if tfrac > 0.01 then rect(bx1, by1, bx1 + (bx2 - bx1) * tfrac, by2, tier[2], 7 * S) end
+  boxGlow = math.max(0, boxGlow - dt * 1.6)
   local comboStr = 'x' .. string.format('%d', math.floor(run.combo))
-  local cs = (30 + 8 * comboPulse) * S
-  local cw = textW(comboStr, cs, fontBlack)
-  text(comboStr, cs, gx - cw / 2, gy - cs * 0.78, A(run.active and cc or C.grey), fontBlack)
-  local ct = 'COMBO'
-  text(ct, 10 * S, gx - textW(ct, 10 * S, fontBold) / 2, gy + 6 * S, A(C.grey), fontBold)
-  local spStr = string.format('%d', math.floor(speed))
-  local spW = textW(spStr, 19 * S, fontBlack)
-  text(spStr, 19 * S, gx - spW / 2, gy + R * 0.52, okSpeed and C.white or C.red, fontBlack)
-  local kmh = 'KM/H'
-  text(kmh, 9 * S, gx - textW(kmh, 9 * S, fontReg) / 2, gy + R * 0.52 + 21 * S, C.grey, fontReg)
+  if comboStr ~= roll.cur then roll.prev, roll.cur, roll.t = roll.cur, comboStr, 0 end
+  roll.t = roll.t + dt
+  local rt = easeOut(roll.t / 0.2)
+  local txtC = tfrac > 0.5 and tier[3] or C.white
+  ui.pushClipRect(vec2(bx1, by1), vec2(bx2, by2), true)
+  local bcx, fs = (bx1 + bx2) / 2, 30 * S
+  if roll.prev and rt < 1 then
+    textC(roll.prev, fs, bcx, by1 + 3 * S - rt * 40 * S, boxW - 16 * S, withA(txtC, 1 - rt), fontBold)
+  end
+  textC(roll.cur, fs, bcx, by1 + 3 * S + (1 - rt) * 40 * S, boxW - 16 * S, A(txtC), fontBold)
+  ui.popClipRect()
+  textC('COMBO', 10 * S, bcx, by2 + 3 * S, boxW, A(C.grey), fontBold)
 
-  -- echoes when the combo reaches a new tier
+  -- echoes when the combo reaches a new tier: the box glows outwards
   for i = #fx.echoes, 1, -1 do
     local e = fx.echoes[i]
     e.age = e.age + dt
-    if e.age > 0.7 then table.remove(fx.echoes, i)
+    if e.age > 0.6 then table.remove(fx.echoes, i)
     else
-      local t = e.age / 0.7
-      ui.drawCircle(vec2(gx, gy), R + 4 * S + easeOut(t) * 46 * S, withA(comboColor(e.tier), 0.8 * (1 - t)), 48, (3.2 * (1 - t) + 0.6) * S)
+      local t = e.age / 0.6
+      local g = easeOut(t) * 14 * S
+      local gc = e.tier >= 10 and tierOf(e.tier)[2] or C.white
+      ui.drawRect(vec2(bx1 - g, by1 - g), vec2(bx2 + g, by2 + g), withA(gc, 0.9 * (1 - t)), 9 * S)
     end
   end
 
-  -----------------------------------------------------------------------
-  local x0 = x + 172 * S
-  local right = x + w - 16 * S
-
-  -- header: logo · OVERTAKE · PB
-  local lw = drawLogo(x0, y + 14 * S, 20 * S, IA)
-  text('OVERTAKE', 13 * S, x0 + lw + 9 * S, y + 17 * S, A(C.grey), fontBold)
-  fx.pbPulse = math.max(0, fx.pbPulse - dt * 0.8)
-  local pb = 'PB ' .. fmt(tonumber(stored.allTimeBest) or 0)
-  local pbS = (14 + 4 * fx.pbPulse) * S
-  text(pb, pbS, right - textW(pb, pbS), y + 16 * S - 2 * fx.pbPulse * S, A(fx.pbPulse > 0 and C.yellow or C.grey))
-
-  -- score
+  -- points pill
+  local px1, py1, px2, py2 = cx0, y + 70 * S, cx1, y + h - 12 * S
   displayScore = approach(displayScore, run.score, 14, dt)
   if math.abs(displayScore - run.score) < 1 then displayScore = run.score end
   scorePulse = math.max(0, scorePulse - dt * 3)
-  local scoreSize = (54 + 8 * scorePulse) * S
-  local scoreStr = fmt(displayScore)
-  text(scoreStr, scoreSize, x0, y + 44 * S - 4 * scorePulse * S, A(run.active and C.white or C.grey), fontBlack)
-  text('PTS', 14 * S, x0 + textW(scoreStr, scoreSize, fontBlack) + 6 * S, y + 44 * S + scoreSize - 28 * S, A(C.grey), fontBold)
+  local pillC = run.active and C.yellow or C.panel2
+  if run.active and scorePulse > 0 then
+    pillC = rgbm(lerp(C.yellow.r, 1, scorePulse * 0.7), lerp(C.yellow.g, 1, scorePulse * 0.7), lerp(C.yellow.b, 1, scorePulse * 0.7), 1)
+  end
+  rect(px1, py1, px2, py2, A(pillC), 9 * S)
+  local pillStr, pillCol, pillSize
+  if run.active or displayScore > 0 then
+    pillStr, pillCol, pillSize = fmt(displayScore) .. ' PTS', run.active and C.black or C.grey, (30 + 4 * scorePulse) * S
+  else
+    pillStr, pillCol, pillSize = 'REACH ' .. CFG.MIN_SPEED .. ' KM/H TO START A RUN', C.grey, 16 * S
+  end
+  local ps = fit(pillStr, pillSize, px2 - px1 - 24 * S, fontBold)
+  text(pillStr, ps, (px1 + px2) / 2 - textW(pillStr, ps, fontBold) / 2, (py1 + py2) / 2 - ps * 0.62, A(pillCol), fontBold)
 
-  -- thin divider + status line
-  rect(x0, y + 118 * S, right, y + 119 * S, A(C.dark))
-  local line, lc = '', C.grey
+  -- rolling checkered strip under the pill
+  checkerOffset = checkerOffset + dt * speed / 3.6 * 3 * S
+  ui.pushClipRect(vec2(px1, py2 + 4 * S), vec2(px2, py2 + 10 * S), true)
+  checker(px1, py2 + 4 * S, px2, 3 * S, 2, run.active and 0.9 or 0.4)
+  ui.popClipRect()
+
+  -- status banner under the panel (warnings, banking, results)
+  local line, lc = nil, C.grey
   if run.active and shoulder.on then
     line = string.format('ON THE SHOULDER  ·  NO POINTS  ·  RESET IN %.1fs', math.max(0, CFG.SHOULDER_TIME - shoulder.timer))
     lc = (math.floor(clock * 6) % 2 == 0) and C.orange or C.red
@@ -825,19 +888,21 @@ local function drawScorePanel(S, dt, screen)
     lc = C.orange
   elseif status.t > 0 then
     line, lc = status.text, status.color
-  elseif not run.active then
-    line = 'REACH ' .. CFG.MIN_SPEED .. ' KM/H TO START A RUN'
-  else
-    line = 'SESSION BEST ' .. fmt(sessionBest) .. '  ·  PASSES ' .. run.passes
   end
-  text(line, 13 * S, x0, y + 128 * S, A(lc), fontBold)
   status.t = math.max(0, status.t - dt)
+  if line then
+    local sy1 = y + h + 6 * S
+    rect(x, sy1, x + w, sy1 + 26 * S, C.panel, 7 * S)
+    rect(x, sy1, x + 4 * S, sy1 + 26 * S, lc, 2 * S)
+    local ls = fit(line, 13 * S, w - 28 * S, fontBold)
+    text(line, ls, x + 14 * S, sy1 + 13 * S - ls * 0.62, lc, fontBold)
+  end
+  if stored.debugLanes then
+    local dl = lanes.state ~= 'ready' and ('LANE MAP ' .. string.upper(lanes.state)) or (shoulder.dist >= 0 and string.format('LANE %.1f m', shoulder.dist) or 'LANE --')
+    text(dl, 12 * S, x + w - textW(dl, 12 * S, fontBold), y + h + (line and 36 or 6) * S, shoulder.on and C.orange or C.grey, fontBold)
+  end
 
-  -- checkered strip along the bottom, rolling with your speed
-  checkerOffset = checkerOffset + dt * speed / 3.6 * 3 * S
-  checker(x, y + h - 10 * S, x + w, 5 * S, 2, run.active and 1 or 0.55)
-
-  -- near-miss light streaks
+  -- near-miss light streaks across the panel
   ui.pushClipRect(vec2(x, y), vec2(x + w, y + h), true)
   for i = #fx.streaks, 1, -1 do
     local s = fx.streaks[i]
@@ -847,22 +912,19 @@ local function drawScorePanel(S, dt, screen)
     elseif t > 0 then
       local len = s.len * w * 0.6
       local sx1 = x + (t * 1.6 - 0.3) * w
-      local sy1 = y + 10 * S + s.y * (h - 30 * S)
-      ui.drawLine(vec2(sx1, sy1), vec2(sx1 - len, sy1 + len * 0.1), withA(C.yellow, 0.75 * (1 - t)), 2.2 * S)
+      local sy1 = y + 8 * S + s.y * (h - 16 * S)
+      ui.drawLine(vec2(sx1, sy1), vec2(sx1 - len, sy1 + len * 0.1), withA(C.white, 0.7 * (1 - t)), 2 * S)
     end
   end
-  ui.popClipRect()
-
-  -- intro wipe: a yellow slash sweeps across as a run starts
+  -- intro wipe as a run starts
   if fx.intro < 0.5 then
     local t = easeInOut(fx.intro / 0.5)
     local wx = x - 40 * S + (w + 80 * S) * t
-    ui.pushClipRect(vec2(x, y), vec2(x + w, y + h), true)
     para(wx, y, wx + 26 * S, y + h, 22 * S, withA(C.yellow, 0.95))
-    ui.popClipRect()
   end
+  ui.popClipRect()
 
-  -- big stamp: RUN LOST / BANKED / CRASHED
+  -- big stamp over the pill: -50% / RUN LOST / BANKED / SHOULDER
   if fx.stamp then
     local st = fx.stamp
     st.age = st.age + dt
@@ -870,34 +932,40 @@ local function drawScorePanel(S, dt, screen)
     else
       local a = sat(st.age / 0.06) * sat((1.6 - st.age) / 0.3)
       local sc = 1.5 - 0.5 * easeOut(st.age / 0.18)
-      local ts = 34 * S
+      local ts = fit(st.text, 30 * S, w * 0.6, fontBlack)
       local tw = textW(st.text, ts, fontBlack)
-      local cx, cy = x0 + (right - x0) / 2, y + 70 * S
+      local scx, scy = (px1 + px2) / 2, (py1 + py2) / 2
       ui.beginScale()
-      para(cx - tw / 2 - 22 * S, cy - 26 * S, cx + tw / 2 + 18 * S, cy + 26 * S, 14 * S, withA(st.color, 0.95 * a))
-      text(st.text, ts, cx - tw / 2 + 2 * S, cy - ts * 0.62, withA(C.black, a), fontBlack)
+      para(scx - tw / 2 - 22 * S, scy - 24 * S, scx + tw / 2 + 18 * S, scy + 24 * S, 14 * S, withA(st.color, 0.95 * a))
+      text(st.text, ts, scx - tw / 2 + 2 * S, scy - ts * 0.62, withA(C.black, a), fontBlack)
       ui.endScale(sc)
     end
   end
 
-  -- popups (right of the panel)
-  local popX = x + w + 14 * S
-  if popX + 300 * S > screen.x then popX = x - 314 * S end
+  -- popups to the right of the panel
+  local popW = 250 * S
+  local popX = x + w + 12 * S
+  if popX + popW > screen.x then popX = x - popW - 12 * S end
   for i, p in ipairs(popups) do
     p.age = p.age + dt
     local a = sat(1 - (p.age - 2.2) / 0.6) * sat(p.age * 8)
     local slide = (1 - easeOut(p.age * 5)) * 40 * S
-    local py = y + 6 * S + (i - 1) * 34 * S
-    local size = (p.big and 26 or 21) * S
-    local ptsStr = p.points == 0 and '0' or ('+' .. fmt(p.points))
+    local py = y - tabH + (i - 1) * 32 * S
+    local ptsStr = p.neg and ('-' .. fmt(p.points)) or (p.points == 0 and '0' or ('+' .. fmt(p.points)))
     if p.label == 'NEW PERSONAL BEST' or p.label == 'SESSION BEST' then ptsStr = fmt(p.points) end
-    para(popX + slide, py + 3 * S, popX + slide + 5 * S, py + size + 1 * S, 4 * S, withA(p.color, a))
-    text(ptsStr, size, popX + slide + 14 * S, py, withA(p.color, a), fontBlack)
-    text(p.label, 14 * S, popX + slide + 22 * S + textW(ptsStr, size, fontBlack), py + size - 17 * S, withA(C.white, a * 0.9))
+    local size = fit(ptsStr, (p.big and 22 or 19) * S, popW * 0.45, fontBold)
+    local pw = textW(ptsStr, size, fontBold)
+    local ls = fit(p.label, 12 * S, popW - pw - 34 * S, fontBold)
+    local bw2 = 22 * S + pw + 8 * S + textW(p.label, ls, fontBold) + 12 * S
+    rect(popX + slide, py, popX + slide + bw2, py + 28 * S, withA(C.panel, 0.92 * a), 7 * S)
+    rect(popX + slide, py, popX + slide + 4 * S, py + 28 * S, withA(p.color, a), 2 * S)
+    text(ptsStr, size, popX + slide + 14 * S, py + 14 * S - size * 0.62, withA(p.color, a), fontBold)
+    text(p.label, ls, popX + slide + 22 * S + pw, py + 14 * S - ls * 0.62, withA(C.white, a * 0.9), fontBold)
   end
   for i = #popups, 1, -1 do if popups[i].age > 2.8 then table.remove(popups, i) end end
 
-  -- particles burst from the gauge
+  -- particles burst from the multiplier box
+  local ox, oy = (bx1 + bx2) / 2, (by1 + by2) / 2
   for i = #particles, 1, -1 do
     local p = particles[i]
     p.life = p.life - dt
@@ -906,8 +974,8 @@ local function drawScorePanel(S, dt, screen)
     else
       p.vy = p.vy + 260 * dt
       p.x, p.y = p.x + p.vx * dt, p.y + p.vy * dt
-      local px1, py1 = gx + p.x * S, gy + p.y * S
-      ui.drawLine(vec2(px1, py1), vec2(px1 - p.vx * 0.02 * S, py1 - p.vy * 0.02 * S), withA(p.color, sat(p.life * 2)), 2 * S)
+      local px, py = ox + p.x * S, oy + p.y * S
+      ui.drawLine(vec2(px, py), vec2(px - p.vx * 0.02 * S, py - p.vy * 0.02 * S), withA(p.color, sat(p.life * 2)), 2 * S)
     end
   end
 
@@ -985,43 +1053,52 @@ local function drawBoard(S, dt, screen)
   for i, r in ipairs(rows) do if r.me then myRank = i end end
   local extraMe = myRank > maxRows
 
-  local w = 340 * S
-  local rowH = 28 * S
-  local h = 52 * S + rowH * (shown + (extraMe and 1 or 0)) + 14 * S
+  local w = 300 * S
+  local rowH = 26 * S
+  local h = 38 * S + rowH * (shown + (extraMe and 1 or 0)) + 8 * S
   local x = tonumber(stored.boardX) or -1
   local y = tonumber(stored.boardY) or -1
   if x < 0 then x = screen.x - w - 40 * S end
-  if y < 0 then y = screen.y * 0.18 end
+  if y < 0 then y = screen.y * 0.18 - 24 * S end
   x, y = clamp(x, 0, screen.x - w), clamp(y, 0, screen.y - h)
   panelRects.board = { x = x, y = y, w = w, h = h }
 
-  rect(x, y, x + w, y + h, C.panel, 4 * S)
-  rect(x, y, x + w, y + 4 * S, C.yellow)
+  rect(x, y, x + w, y + h, C.panel, 10 * S)
   dragHint('board', x, y, w, h, S)
-  -- header: mini emblem + title
-  para(x + 14 * S, y + 16 * S, x + 20 * S, y + 36 * S, 5 * S, C.yellow)
-  text('LEADERBOARD', 17 * S, x + 32 * S, y + 17 * S, C.white, fontBlack)
+  -- header: little bar-chart icon + title
+  for k = 0, 2 do
+    local bh2 = (5 + k * 3) * S
+    rect(x + 14 * S + k * 4 * S, y + 22 * S - bh2, x + 17 * S + k * 4 * S, y + 22 * S, C.yellow, 1)
+  end
+  text('Server Leaderboard', 13 * S, x + 32 * S, y + 9 * S, C.white, fontBold)
   local sub = 'SESSION BEST'
-  text(sub, 12 * S, x + w - 14 * S - textW(sub, 12 * S, fontReg), y + 20 * S, C.grey, fontReg)
+  text(sub, 10 * S, x + w - 12 * S - textW(sub, 10 * S, fontBold), y + 12 * S, C.grey, fontBold)
 
   local function row(i, r, ry)
-    if r.me then para(x + 6 * S, ry - 3 * S, x + w - 12 * S, ry + rowH - 4 * S, 6 * S, withA(C.yellow, 0.16)) end
-    local rankC = i == 1 and C.yellow or (r.me and C.white or C.grey)
-    text(tostring(i), 16 * S, x + 16 * S, ry, rankC, fontBlack)
-    text(utf8Cut(r.name or '?', 16), 16 * S, x + 44 * S, ry, C.white, fontReg)
+    local bg = r.me and withA(C.yellow, 0.14) or (i % 2 == 1 and C.panel2 or nil)
+    if bg then rect(x + 6 * S, ry, x + w - 6 * S, ry + rowH - 3 * S, bg, 5 * S) end
+    local ty = ry + (rowH - 3 * S) / 2 - 13 * S * 0.62
+    local rankC = i == 1 and C.yellow or C.grey
+    text('#' .. i, 13 * S, x + 14 * S, ty, rankC, fontBold)
     local bestStr = fmt(r.best)
-    text(bestStr, 16 * S, x + w - 16 * S - textW(bestStr, 16 * S, fontBlack), ry, i == 1 and C.yellow or C.white, fontBlack)
+    local bw = textW(bestStr, 13 * S, fontBold)
+    local liveW = 0
     if r.live and r.current > 0 then
       local liveStr = fmt(r.current)
-      local lx = x + w - 16 * S - textW(bestStr, 16 * S, fontBlack) - 14 * S - textW(liveStr, 13 * S, fontReg)
+      liveW = textW(liveStr, 11 * S, fontBold) + 20 * S
+      local lx = x + w - 14 * S - bw - liveW
       local pulse = 0.55 + 0.45 * math.sin(clock * 6)
-      ui.drawCircleFilled(vec2(lx - 9 * S, ry + 10 * S), 3.5 * S, withA(C.red, pulse))
-      text(liveStr, 13 * S, lx, ry + 2 * S, C.grey, fontReg)
+      ui.drawCircleFilled(vec2(lx + 4 * S, ty + 8 * S), 3.2 * S, withA(C.red, pulse))
+      text(liveStr, 11 * S, lx + 12 * S, ty + 1.5 * S, C.grey, fontBold)
     end
+    local nameMax = w - 14 * S - bw - liveW - 52 * S - 8 * S
+    local name = utf8Cut(r.name or '?', 18)
+    local ns = fit(name, 13 * S, nameMax, fontBold)
+    text(name, ns, x + 48 * S, ty + (13 * S - ns) * 0.5, r.me and C.yellow or C.white, fontBold)
+    text(bestStr, 13 * S, x + w - 14 * S - bw, ty, i == 1 and C.yellow or C.white, fontBold)
   end
 
-  -- rows glide to their new place when the order changes
-  local base = y + 52 * S
+  local base = y + 36 * S
   local seen = {}
   for i = 1, shown do
     local r = rows[i]
