@@ -1,5 +1,5 @@
 --[[
-  CORSA OVERTAKE  v1.2
+  CORSA OVERTAKE  v1.3
   Overtake scoring for AssettoServer traffic servers (CSP online script).
 
   Load it from the server's csp_extra_options.ini:
@@ -36,7 +36,7 @@ local CFG = {
   CHAT_ON_BANK_MIN   = 2000,  -- post banked runs at or above this to the chat (0 = off)
   SCORETRACKER       = false, -- true = also send runs to ScoreTrackerPlugin (server plugin)
   -- Raw GitHub link to corsa_wordmark.png (upload it next to this script). Empty = text logo.
-  LOGO_URL           = 'https://raw.githubusercontent.com/freered9855-sudo/corsa_overtake/refs/heads/main/corsa_wordmark.png',
+  LOGO_URL           = '',
 }
 
 ---------------------------------------------------------------------------
@@ -159,7 +159,7 @@ local fx = {
   streaks = {},      -- light streaks across the panel on near misses
   echoes = {},       -- ring echoes when the combo reaches a new tier
   pbPulse = 0,
-  lap = 0,           -- idle lapping dot position on the ring (0..1)
+  sweep = 99,        -- gauge start-up sweep timer
 }
 local COMBO_TIERS = { 5, 10, 20, 30, 50, 75, 100 }
 
@@ -488,59 +488,20 @@ local function drawLogo(x, y, h, alpha)
 end
 
 ---------------------------------------------------------------------------
--- The Nordschleife emblem from the Corsa logo, as a path we can animate
+-- Speedometer gauge helpers
 ---------------------------------------------------------------------------
-local RING_PTS = {0.095,0.219,0.115,0.204,0.139,0.180,0.161,0.155,0.174,0.128,0.169,0.100,0.171,0.073,0.191,0.050,0.218,0.044,0.246,0.054,0.278,0.056,0.307,0.046,0.332,0.028,0.362,0.017,0.391,0.004,0.417,0.000,0.429,0.020,0.430,0.051,0.442,0.078,0.468,0.096,0.498,0.106,0.529,0.115,0.557,0.130,0.584,0.148,0.613,0.160,0.643,0.156,0.671,0.142,0.699,0.141,0.714,0.161,0.709,0.189,0.715,0.214,0.739,0.231,0.758,0.252,0.753,0.277,0.739,0.303,0.727,0.333,0.708,0.359,0.685,0.382,0.658,0.401,0.628,0.411,0.605,0.426,0.610,0.450,0.625,0.475,0.619,0.501,0.596,0.521,0.570,0.540,0.544,0.560,0.517,0.579,0.490,0.596,0.462,0.611,0.433,0.625,0.405,0.640,0.377,0.656,0.350,0.675,0.325,0.698,0.301,0.721,0.276,0.744,0.251,0.769,0.227,0.793,0.202,0.817,0.177,0.839,0.152,0.861,0.126,0.880,0.101,0.884,0.080,0.881,0.065,0.901,0.051,0.930,0.048,0.959,0.048,0.984,0.027,1.000,0.003,0.996,0.000,0.970,0.012,0.941,0.025,0.912,0.029,0.883,0.026,0.854,0.041,0.828,0.065,0.805,0.094,0.792,0.126,0.789,0.157,0.782,0.185,0.769,0.202,0.752,0.188,0.738,0.159,0.736,0.129,0.729,0.101,0.715,0.077,0.694,0.053,0.672,0.033,0.649,0.027,0.608,0.030,0.543,0.036,0.478,0.046,0.413,0.059,0.348,0.075,0.284,0.095,0.219}
-local RING_ASPECT = 0.758
-local RING_DOT = { 0.083, 0.860 }
-local RING, RING_LEN = {}, {}
-do
-  local total = 0
-  for i = 1, #RING_PTS, 2 do
-    local p = { RING_PTS[i], RING_PTS[i + 1] }
-    if #RING > 0 then
-      local q = RING[#RING]
-      total = total + math.sqrt((p[1] - q[1]) ^ 2 + (p[2] - q[2]) ^ 2)
-    end
-    RING[#RING + 1] = p
-    RING_LEN[#RING_LEN + 1] = total
-  end
-  for i = 1, #RING_LEN do RING_LEN[i] = RING_LEN[i] / total end
-end
+local GA0, GA1 = math.rad(135), math.rad(405)    -- 270 degree sweep, open at the bottom
+local GAUGE_MAX = 260                              -- km/h at the end of the scale
+local function gAngle(f) return GA0 + (GA1 - GA0) * f end
 
-local function ringAt(f)
-  f = f % 1
-  for i = 2, #RING do
-    if RING_LEN[i] >= f then
-      local a, b = RING[i - 1], RING[i]
-      local t = (f - RING_LEN[i - 1]) / math.max(1e-6, RING_LEN[i] - RING_LEN[i - 1])
-      return a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t
-    end
+local function arc(cx, cy, r, a0, a1, color, thick)
+  if a1 - a0 < 0.005 then return end
+  local steps = math.max(2, math.ceil((a1 - a0) / math.rad(4)))
+  for i = 0, steps do
+    local a = a0 + (a1 - a0) * i / steps
+    ui.pathLineTo(vec2(cx + math.cos(a) * r, cy + math.sin(a) * r))
   end
-  return RING[#RING][1], RING[#RING][2]
-end
-
--- draw the part of the ring between fractions f0..f1 (0..1), optionally scaled about its centre
-local function drawRing(ox, oy, h, f0, f1, color, thick, scale)
-  scale = scale or 1
-  local cx, cy = ox + h * RING_ASPECT / 2, oy + h / 2
-  local function P(px, py) return vec2(cx + (ox + px * h - cx) * scale, cy + (oy + py * h - cy) * scale) end
-  if f1 - f0 <= 0.001 then return end
-  local x, y = ringAt(f0)
-  ui.pathLineTo(P(x, y))
-  for i = 1, #RING do
-    if RING_LEN[i] > f0 and RING_LEN[i] < f1 then ui.pathLineTo(P(RING[i][1], RING[i][2])) end
-  end
-  x, y = ringAt(math.min(f1, 0.99999))
-  ui.pathLineTo(P(x, y))
   ui.pathStroke(color, false, thick)
-end
-
-local function ringHead(ox, oy, h, f, color, S)
-  local x, y = ringAt(f)
-  local p = vec2(ox + x * h, oy + y * h)
-  ui.drawCircleFilled(p, 9 * S, withA(color, 0.22 * IA))
-  ui.drawCircleFilled(p, 4.2 * S, A(color))
 end
 
 ---------------------------------------------------------------------------
@@ -600,7 +561,7 @@ end
 -- SCORE PANEL
 ---------------------------------------------------------------------------
 local function drawScorePanel(S, dt, screen)
-  local w, h = 450 * S, 176 * S
+  local w, h = 440 * S, 178 * S
   local x = tonumber(stored.scoreX) or -1
   local y = tonumber(stored.scoreY) or -1
   if x < 0 then x = 40 * S end
@@ -626,35 +587,70 @@ local function drawScorePanel(S, dt, screen)
   dragHint('score', x, y, w, h, S)
 
   -----------------------------------------------------------------------
-  -- Nordschleife emblem = combo timer
-  local ringH = 118 * S
-  local rx, ry = x + 22 * S, y + 18 * S
-  drawRing(rx, ry, ringH, 0, 1, withA(C.yellow, 0.14), 2.2 * S)
-  local rdx, rdy = ringAt(0)
+  -- SPEEDOMETER: outer ticks = speed, inner arc = combo timer, centre = combo
+  local gx, gy, R = x + 84 * S, y + 86 * S, 64 * S
   local cc = comboColor(run.combo)
-  if crashFlash > 0 then
-    drawRing(rx, ry, ringH, 0, 1, withA(C.red, crashFlash), 3.2 * S)
-  elseif run.active then
-    local drawOn = easeInOut(fx.intro / 0.8)
-    local f = drawOn < 1 and drawOn or sat(run.comboTimer / CFG.COMBO_TIME)
-    local rc = drawOn < 1 and C.yellow or cc
-    if f > 0.002 then
-      drawRing(rx, ry, ringH, 0, f, A(rc), 3.4 * S)
-      ringHead(rx, ry, ringH, f, rc, S)
-    end
-  else
-    -- idle: a dot laps the circuit, faster the faster you drive
-    fx.lap = (fx.lap + dt * (0.05 + speed / 2500)) % 1
-    local f0 = fx.lap - 0.07
-    if f0 >= 0 then drawRing(rx, ry, ringH, f0, fx.lap, withA(C.yellow, 0.8), 3 * S)
-    else
-      drawRing(rx, ry, ringH, 1 + f0, 1, withA(C.yellow, 0.8), 3 * S)
-      drawRing(rx, ry, ringH, 0, fx.lap, withA(C.yellow, 0.8), 3 * S)
-    end
-    local IAold = IA; IA = 1; ringHead(rx, ry, ringH, fx.lap, C.yellow, S); IA = IAold
+  ui.drawCircleFilled(vec2(gx, gy), R + 4 * S, C.panel2)
+
+  -- start-up sweep (needle to the top of the scale and back) when a run starts
+  local speedF = sat(speed / GAUGE_MAX)
+  local shownF = speedF
+  if fx.intro < 0.9 then
+    local t = fx.intro / 0.9
+    shownF = t < 0.45 and easeInOut(t / 0.45) or lerp(1, speedF, easeInOut((t - 0.45) / 0.55))
   end
-  -- start / finish dot
-  ui.drawCircleFilled(vec2(rx + RING_DOT[1] * ringH, ry + RING_DOT[2] * ringH), 3.2 * S, C.white)
+  local okSpeed = speed >= CFG.MIN_SPEED
+  local N = 41
+  for i = 0, N - 1 do
+    local f = i / (N - 1)
+    local a = gAngle(f)
+    local major = i % 5 == 0
+    local r1 = R - (major and 13 or 8) * S
+    local col = C.dark
+    if f <= shownF + 0.001 then
+      if crashFlash > 0 then col = C.red
+      elseif fx.intro < 0.9 then col = C.yellow
+      elseif not okSpeed then col = C.red
+      elseif f > 0.8 then col = C.white
+      else col = C.yellow end
+    end
+    ui.drawLine(vec2(gx + math.cos(a) * r1, gy + math.sin(a) * r1), vec2(gx + math.cos(a) * R, gy + math.sin(a) * R), col, (major and 3.4 or 2.6) * S)
+  end
+  -- minimum speed marker (white notch outside the scale)
+  local ma = gAngle(CFG.MIN_SPEED / GAUGE_MAX)
+  local mc, ms = math.cos(ma), math.sin(ma)
+  ui.drawTriangleFilled(vec2(gx + mc * (R + 3 * S) - ms * 4 * S, gy + ms * (R + 3 * S) + mc * 4 * S),
+    vec2(gx + mc * (R + 3 * S) + ms * 4 * S, gy + ms * (R + 3 * S) - mc * 4 * S),
+    vec2(gx + mc * (R + 10 * S), gy + ms * (R + 10 * S)), C.white)
+
+  -- combo timer arc, draining as the combo runs out
+  local rr = R - 22 * S
+  arc(gx, gy, rr, GA0, GA1, C.dark, 5 * S)
+  local tf = 0
+  if run.active then tf = fx.intro < 0.9 and easeInOut(fx.intro / 0.9) or sat(run.comboTimer / CFG.COMBO_TIME) end
+  if tf > 0.003 then
+    local ac2 = fx.intro < 0.9 and C.yellow or cc
+    arc(gx, gy, rr, GA0, gAngle(tf), A(ac2), 5 * S)
+    local ha = gAngle(tf)
+    local hp = vec2(gx + math.cos(ha) * rr, gy + math.sin(ha) * rr)
+    ui.drawCircleFilled(hp, 8 * S, withA(ac2, 0.25 * IA))
+    ui.drawCircleFilled(hp, 3.6 * S, A(ac2))
+  end
+
+  -- centre: combo and speed
+  comboPulse = math.max(0, comboPulse - dt * 3)
+  local comboStr = 'x' .. string.format('%d', math.floor(run.combo))
+  local cs = (30 + 8 * comboPulse) * S
+  local cw = textW(comboStr, cs, fontBlack)
+  text(comboStr, cs, gx - cw / 2, gy - cs * 0.78, A(run.active and cc or C.grey), fontBlack)
+  local ct = 'COMBO'
+  text(ct, 10 * S, gx - textW(ct, 10 * S, fontBold) / 2, gy + 6 * S, A(C.grey), fontBold)
+  local spStr = string.format('%d', math.floor(speed))
+  local spW = textW(spStr, 19 * S, fontBlack)
+  text(spStr, 19 * S, gx - spW / 2, gy + R * 0.52, okSpeed and C.white or C.red, fontBlack)
+  local kmh = 'KM/H'
+  text(kmh, 9 * S, gx - textW(kmh, 9 * S, fontReg) / 2, gy + R * 0.52 + 21 * S, C.grey, fontReg)
+
   -- echoes when the combo reaches a new tier
   for i = #fx.echoes, 1, -1 do
     local e = fx.echoes[i]
@@ -662,12 +658,12 @@ local function drawScorePanel(S, dt, screen)
     if e.age > 0.7 then table.remove(fx.echoes, i)
     else
       local t = e.age / 0.7
-      drawRing(rx, ry, ringH, 0, 1, withA(comboColor(e.tier), 0.8 * (1 - t)), 2.4 * S * (1 - t) + 0.5, 1 + easeOut(t) * 0.55)
+      ui.drawCircle(vec2(gx, gy), R + 4 * S + easeOut(t) * 46 * S, withA(comboColor(e.tier), 0.8 * (1 - t)), 48, (3.2 * (1 - t) + 0.6) * S)
     end
   end
 
   -----------------------------------------------------------------------
-  local x0 = x + 128 * S
+  local x0 = x + 172 * S
   local right = x + w - 16 * S
 
   -- header: logo · OVERTAKE · PB
@@ -682,41 +678,13 @@ local function drawScorePanel(S, dt, screen)
   displayScore = approach(displayScore, run.score, 14, dt)
   if math.abs(displayScore - run.score) < 1 then displayScore = run.score end
   scorePulse = math.max(0, scorePulse - dt * 3)
-  local scoreSize = (50 + 8 * scorePulse) * S
+  local scoreSize = (54 + 8 * scorePulse) * S
   local scoreStr = fmt(displayScore)
-  text(scoreStr, scoreSize, x0, y + 42 * S - 4 * scorePulse * S, A(run.active and C.white or C.grey), fontBlack)
-  text('PTS', 14 * S, x0 + textW(scoreStr, scoreSize, fontBlack) + 6 * S, y + 42 * S + scoreSize - 27 * S, A(C.grey), fontBold)
+  text(scoreStr, scoreSize, x0, y + 44 * S - 4 * scorePulse * S, A(run.active and C.white or C.grey), fontBlack)
+  text('PTS', 14 * S, x0 + textW(scoreStr, scoreSize, fontBlack) + 6 * S, y + 44 * S + scoreSize - 28 * S, A(C.grey), fontBold)
 
-  -- combo badge (slanted)
-  comboPulse = math.max(0, comboPulse - dt * 3)
-  local bw, bh, sk = 98 * S, 52 * S, 12 * S
-  local bx, by = right - bw - sk, y + 44 * S
-  para(bx, by, bx + bw, by + bh, sk, A(C.panel2))
-  para(bx + sk * (1 - 4 * S / bh), by, bx + bw + sk * (1 - 4 * S / bh), by + 4 * S, sk * 4 * S / bh, A(cc))
-  local comboStr = 'x' .. string.format('%d', math.floor(run.combo))
-  local cs = (34 + 10 * comboPulse) * S
-  local cw = textW(comboStr, cs, fontBlack)
-  text(comboStr, cs, bx + sk / 2 + (bw - cw) / 2, by + (bh - cs * 1.2) / 2 + 2 * S, A(cc), fontBlack)
-  text('COMBO', 11 * S, bx + bw - textW('COMBO', 11 * S, fontReg), by + bh + 3 * S, A(C.grey), fontReg)
-
-  -- speed: slanted segments like shift lights
-  local n, gap = 26, 3 * S
-  local sy, sh = y + 116 * S, 10 * S
-  local segW = (right - x0 - (n - 1) * gap) / n
-  local lit = math.floor(sat(speed / 260) * n + 0.5)
-  local okSpeed = speed >= CFG.MIN_SPEED
-  for i = 0, n - 1 do
-    local sx = x0 + i * (segW + gap)
-    local col = C.dark
-    if i < lit then col = okSpeed and (i >= n - 6 and C.white or C.yellow) or C.red end
-    para(sx, sy, sx + segW, sy + sh, 3 * S, A(col))
-  end
-  local mX = x0 + (right - x0) * (CFG.MIN_SPEED / 260)
-  ui.drawTriangleFilled(vec2(mX - 4 * S, sy + sh + 7 * S), vec2(mX + 4 * S, sy + sh + 7 * S), vec2(mX, sy + sh + 2 * S), A(C.white))
-  text(string.format('%d', math.floor(speed)), 16 * S, x0, sy + sh + 6 * S, A(okSpeed and C.white or C.red), fontBlack)
-  text('KM/H', 11 * S, x0 + textW(string.format('%d', math.floor(speed)), 16 * S, fontBlack) + 4 * S, sy + sh + 10 * S, A(C.grey), fontReg)
-
-  -- status line
+  -- thin divider + status line
+  rect(x0, y + 118 * S, right, y + 119 * S, A(C.dark))
   local line, lc = '', C.grey
   if run.active and run.slowTimer > 0 then
     line = string.format('BELOW %d KM/H  ·  BANKING IN %.1fs', CFG.MIN_SPEED, math.max(0, CFG.BANK_DELAY - run.slowTimer))
@@ -728,8 +696,7 @@ local function drawScorePanel(S, dt, screen)
   else
     line = 'SESSION BEST ' .. fmt(sessionBest) .. '  ·  PASSES ' .. run.passes
   end
-  local lw2 = textW(line, 13 * S, fontReg)
-  text(line, 13 * S, right - lw2, sy + sh + 8 * S, A(lc), fontReg)
+  text(line, 13 * S, x0, y + 128 * S, A(lc), fontBold)
   status.t = math.max(0, status.t - dt)
 
   -- checkered strip along the bottom, rolling with your speed
@@ -771,7 +738,7 @@ local function drawScorePanel(S, dt, screen)
       local sc = 1.5 - 0.5 * easeOut(st.age / 0.18)
       local ts = 34 * S
       local tw = textW(st.text, ts, fontBlack)
-      local cx, cy = x + w / 2 + 40 * S, y + h / 2 - 8 * S
+      local cx, cy = x0 + (right - x0) / 2, y + 70 * S
       ui.beginScale()
       para(cx - tw / 2 - 22 * S, cy - 26 * S, cx + tw / 2 + 18 * S, cy + 26 * S, 14 * S, withA(st.color, 0.95 * a))
       text(st.text, ts, cx - tw / 2 + 2 * S, cy - ts * 0.62, withA(C.black, a), fontBlack)
@@ -796,8 +763,7 @@ local function drawScorePanel(S, dt, screen)
   end
   for i = #popups, 1, -1 do if popups[i].age > 2.8 then table.remove(popups, i) end end
 
-  -- particles (from the combo badge)
-  local ox, oy = bx + bw / 2, by + bh / 2
+  -- particles burst from the gauge
   for i = #particles, 1, -1 do
     local p = particles[i]
     p.life = p.life - dt
@@ -806,7 +772,7 @@ local function drawScorePanel(S, dt, screen)
     else
       p.vy = p.vy + 260 * dt
       p.x, p.y = p.x + p.vx * dt, p.y + p.vy * dt
-      local px1, py1 = ox + p.x * S, oy + p.y * S
+      local px1, py1 = gx + p.x * S, gy + p.y * S
       ui.drawLine(vec2(px1, py1), vec2(px1 - p.vx * 0.02 * S, py1 - p.vy * 0.02 * S), withA(p.color, sat(p.life * 2)), 2 * S)
     end
   end
@@ -899,9 +865,8 @@ local function drawBoard(S, dt, screen)
   rect(x, y, x + w, y + 4 * S, C.yellow)
   dragHint('board', x, y, w, h, S)
   -- header: mini emblem + title
-  local eh = 30 * S
-  drawRing(x + 14 * S, y + 12 * S, eh, 0, 1, C.yellow, 1.8 * S)
-  text('LEADERBOARD', 17 * S, x + 14 * S + eh * RING_ASPECT + 10 * S, y + 17 * S, C.white, fontBlack)
+  para(x + 14 * S, y + 16 * S, x + 20 * S, y + 36 * S, 5 * S, C.yellow)
+  text('LEADERBOARD', 17 * S, x + 32 * S, y + 17 * S, C.white, fontBlack)
   local sub = 'SESSION BEST'
   text(sub, 12 * S, x + w - 14 * S - textW(sub, 12 * S, fontReg), y + 20 * S, C.grey, fontReg)
 
